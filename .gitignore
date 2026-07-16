@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment / secrets
+.env
+
+# Database / runtime data
+data/*
+!data/.gitkeep
+
+# Logs
+*.log
+
+# Backups
+*.bak
+*.bak.*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Stray/legacy artifacts (pre-repo cruft, not project files)
+/2]
+/Se
+/git
+/FETCH_HEAD
+/MonitorUnifi/
+/unifi-intelligence-hub/
+/unifi_monitor.db

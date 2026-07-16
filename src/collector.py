@@ -1,0 +1,1920 @@
+"""
+Data Collector — polls the UniFi API and persists everything to the database.
+
+Pipeline por ciclo de coleta:
+  1. Sync client registry (MAC → nome/hostname/IP/vendor).
+  2. Snapshot WAN status (latência, uptime, bytes).
+  3. Coleta eventos de segurança:
+       → Primeiro tenta system-log v2 (firmware 8.x+ / UniFi OS 3.x+)
+       → Fallback para /stat/event v1 (firmware legado)
+  4. Snapshot DPI por cliente.
+  5. AuditEngine (detecção de dispositivos suspeitos).
+
+Coleta incremental: o system-log usa timestampFrom para buscar apenas
+eventos novos desde a última execução. Na primeira execução importa
+todo o histórico disponível (pode ser 12k+ eventos).
+"""
+from __future__ import annotations
+
+import re
+import signal
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import schedule
+from loguru import logger
+
+from src.api_client import UniFiAPIClient
+from src.audit_engine import AuditEngine
+from src.database_manager import DatabaseManager
+from src import agent as _agent
+
+# ── regex para parsear mensagem do system-log ─────────────────────────
+# Formato: "DEVICE_NAME MAC_SUFFIX was blocked from accessing DST_IP[:PORT]
+#           by the RULE_NAME [firewall|traffic] rule"
+_BLOCK_RE = re.compile(
+    r"(?P<device>.+?)\s+"
+    r"(?P<mac_suffix>[0-9a-f]{2}(?::[0-9a-f]{2}){1,5})\s+"
+    r"was blocked from accessing\s+"
+    r"(?P<dst>[\d.a-fA-F:]+)"
+    r"(?::(?P<port>\d+))?"
+    r"\s+by\s+the\s+(?P<rule>.+?)(?:\s+(?:firewall|traffic)\s+rule)?\.?$",
+    re.IGNORECASE,
+)
+
+# Mapeamento nível system-log → severidade interna
+_LEVEL_TO_SEV: Dict[str, str] = {
+    "error":    "high",
+    "critical": "critical",
+    "warn":     "medium",
+    "warning":  "medium",
+    "info":     "low",
+    "debug":    "low",
+}
+
+
+class DataCollector:
+    def __init__(
+        self,
+        api: UniFiAPIClient,
+        db: DatabaseManager,
+        audit: AuditEngine,
+        events_fetch_limit: int = 3000,
+    ) -> None:
+        self._api    = api
+        self._db     = db
+        self._audit  = audit
+        self._limit  = events_fetch_limit
+        self._client_map: Dict[str, str] = {}   # mac → display name cache
+
+    # ------------------------------------------------------------------
+    # Entry points
+    # ------------------------------------------------------------------
+
+    def _try_enable_dpi_once(self) -> None:
+        """Tenta habilitar DPI e atualiza categorias DPI na primeira execução."""
+        try:
+            ok = self._api.enable_dpi()
+            if ok:
+                self._db.upsert_state("dpi_enabled", "true")
+        except Exception as exc:
+            logger.debug("DPI enable attempt failed (non-critical): {}", exc)
+        # Atualiza mapeamento de categorias DPI da API oficial
+        self._api.get_dpi_categories()
+
+    def collect_once(self) -> None:
+        """Executa um ciclo completo de coleta."""
+        logger.info("▶ Collection cycle starting at {}", datetime.utcnow().isoformat())
+        try:
+            self._api.discover_site()
+            self._sync_clients()
+            self._collect_client_snapshots()
+            self._collect_wan_status()
+            self._collect_wan_throughput()
+            self._collect_dashboard_stats()
+            self._collect_device_statistics()
+            self._collect_port_stats()
+            self._collect_network_statistics()
+            self._collect_vpn_status()
+            self._process_events()
+            self._collect_dpi()
+            self._collect_traffic_flows()
+            self._collect_ap_stats()
+            self._collect_rogue_aps()
+            self._collect_firewall_rules()
+            self._collect_port_forwards()
+            self._audit.run()
+            self._check_and_generate_alerts()
+        except Exception as exc:
+            logger.exception("Unhandled error in collection cycle: {}", exc)
+        self._db.upsert_state("last_collection_ts", datetime.utcnow().isoformat())
+        logger.info("✔ Collection cycle complete")
+
+    def run_continuous(self, interval_seconds: int = 60) -> None:
+        """Executa continuamente até SIGINT/SIGTERM."""
+        self._try_enable_dpi_once()
+        self.collect_once()
+        schedule.every(interval_seconds).seconds.do(self.collect_once)
+        # Agente de análise: a cada hora (minimiza tokens/custo)
+        schedule.every(1).hours.do(_agent.run_analysis, self._db)
+        # Retenção de dados: uma vez por dia
+        schedule.every().day.at("03:00").do(self._db.apply_data_retention, days=90)
+        # Speedtest semanal: toda segunda às 06:00
+        schedule.every().monday.at("06:00").do(self._trigger_speedtest)
+        # Se speedtest não rodou nos últimos 7 dias, agendar para daqui 5min
+        self._schedule_speedtest_if_stale()
+        logger.info(
+            "Scheduler started — polling every {}s.  Ctrl+C to stop.",
+            interval_seconds,
+        )
+
+        stop = {"flag": False}
+
+        def _handle(signum, frame):  # noqa: ANN001
+            logger.info("Shutdown signal — stopping collector.")
+            stop["flag"] = True
+
+        signal.signal(signal.SIGINT,  _handle)
+        signal.signal(signal.SIGTERM, _handle)
+
+        while not stop["flag"]:
+            schedule.run_pending()
+            time.sleep(1)
+
+        self._api.logout()
+        logger.info("Collector stopped cleanly.")
+
+    # ------------------------------------------------------------------
+    # Step 1: Sync client registry
+    # ------------------------------------------------------------------
+
+    def _sync_clients(self) -> None:
+        clients = self._api.get_known_clients()
+        active  = self._api.get_active_clients()
+
+        active_macs: set = set()
+        merged: Dict[str, Dict] = {}
+        for c in clients:
+            mac = c.get("mac", "").lower()
+            if mac:
+                merged[mac] = c
+        for c in active:
+            mac = c.get("mac", "").lower()
+            if mac:
+                merged.setdefault(mac, {}).update(c)
+                active_macs.add(mac)
+
+        for mac, data in merged.items():
+            # Enrich data with device fingerprint before upsert
+            data["device_type"] = AuditEngine.infer_device_type(
+                dev_cat  = data.get("dev_cat", ""),
+                vendor   = data.get("oui", ""),
+                hostname = data.get("hostname", ""),
+                os_name  = data.get("os_name", ""),
+            )
+            data["os_name"]    = data.get("os_name") or data.get("os_class")
+            data["dev_family"] = data.get("dev_family") or data.get("dev_cat")
+            # Only update last_seen for currently active clients
+            data["_is_active"] = mac in active_macs
+            self._db.upsert_client(data)
+
+        self._client_map = self._db.get_all_clients_map()
+        logger.debug("Client registry synced: {} devices", len(merged))
+
+    # ------------------------------------------------------------------
+    # Step 2: WAN status snapshot
+    # ------------------------------------------------------------------
+
+    def _collect_wan_status(self) -> None:
+        health_data = self._api.get_health()
+        devices     = self._api.get_devices()
+        ts = datetime.utcnow()
+
+        # ── Pré-extrair dados chave do subsistema "wan" da health API ──────
+        # O firmware 10.3.58 retorna APENAS um subsistema "wan" (não "wan2").
+        # Dados de WAN2 ficam em uptime_stats.WAN2 dentro do mesmo subsistema.
+        # gw_system-stats.uptime é o uptime do gateway (UDM-Pro), disponível
+        # sempre que o subsistema "wan" estiver presente.
+        wan_sub = next(
+            (s for s in health_data if s.get("subsystem", "").lower() == "wan"), {}
+        )
+        www_sub = next(
+            (s for s in health_data if s.get("subsystem", "").lower() == "www"), {}
+        )
+        uptime_stats = wan_sub.get("uptime_stats") or {}
+        gw_sys       = wan_sub.get("gw_system-stats") or {}
+
+        # Uptime do gateway (UDM-Pro) — fallback quando uptime_stats.<WAN> ausente
+        try:
+            gw_uptime = int(gw_sys.get("uptime") or 0) or None
+        except (TypeError, ValueError):
+            gw_uptime = None
+
+        logger.info(
+            "WAN health: gw_uptime={}s, uptime_stats keys={}, www_latency={}ms",
+            gw_uptime,
+            list(uptime_stats.keys()),
+            www_sub.get("latency"),
+        )
+
+        # Build supplemental data from /stat/device wan1/wan2 fields
+        device_wan: Dict[str, Dict] = {}
+        for dev in devices:
+            for iface_key, label in (("wan1", "WAN"), ("wan2", "WAN2")):
+                wan_data = dev.get(iface_key)
+                if isinstance(wan_data, dict) and wan_data:
+                    device_wan[label] = wan_data
+
+        saved_ifaces: set = set()
+
+        # ── Processar cada interface WAN ───────────────────────────────────
+        for iface_label in ("WAN", "WAN2"):
+            # Encontrar subsistema da health API (firmware antigo pode ter "wan2")
+            sub_key  = iface_label.lower()
+            sub_data = next(
+                (s for s in health_data if s.get("subsystem", "").lower() == sub_key),
+                wan_sub if iface_label == "WAN" else {},
+            )
+            if not sub_data and iface_label == "WAN":
+                continue
+
+            dev_wan = device_wan.get(iface_label, {})
+
+            # Uptime do link: uptime_stats.<IFACE>.uptime → gw_uptime como fallback
+            iface_stats = uptime_stats.get(iface_label) or {}
+            wan_uptime  = iface_stats.get("uptime") or gw_uptime
+
+            # Latência: monitors (uptime_stats) → www.latency → device
+            latency = (
+                iface_stats.get("latency_average")
+                or sub_data.get("latency")
+                or dev_wan.get("latency")
+                or dev_wan.get("latency_ms")
+                or (www_sub.get("latency") if iface_label == "WAN" else None)
+            )
+
+            wan_ip = sub_data.get("wan_ip") or dev_wan.get("ip")
+            status = sub_data.get("status") or ("ok" if wan_uptime else "unknown")
+
+            # Para WAN2: se não há subsistema próprio mas há dados em uptime_stats
+            if iface_label == "WAN2" and not wan_ip:
+                wan_ip = dev_wan.get("ip") or dev_wan.get("wan_ip")
+            if not wan_ip and not wan_uptime:
+                continue  # sem dados para esta interface
+
+            logger.info(
+                "WAN {}: status={} uptime={}s latency={}ms ip={}",
+                iface_label, status, wan_uptime, latency, wan_ip,
+            )
+
+            self._db.insert_wan_status({
+                "interface": iface_label,
+                "status":    status,
+                "uptime":    wan_uptime,
+                "latency":   latency,
+                "rx_bytes":  sub_data.get("rx_bytes-r") or dev_wan.get("rx_bytes-r"),
+                "tx_bytes":  sub_data.get("tx_bytes-r") or dev_wan.get("tx_bytes-r"),
+                "wan_ip":    wan_ip,
+                "timestamp": ts,
+            })
+            saved_ifaces.add(iface_label)
+
+        logger.info("WAN status snapshot salvo: {}", saved_ifaces)
+
+    # ------------------------------------------------------------------
+    # Step 3: Security events — system-log v2 com fallback para v1
+    # ------------------------------------------------------------------
+
+    def _process_events(self) -> None:
+        """
+        Tenta coletar eventos de segurança via system-log (v2).
+        Se o endpoint não existir (firmware antigo), usa /stat/event (v1).
+        """
+        new_blocks = 0
+
+        # ── Tentativa principal: system-log v2 ────────────────────────
+        syslog_blocks = self._collect_from_system_log()
+        if syslog_blocks is not None:
+            new_blocks = syslog_blocks
+        else:
+            # ── Fallback: /stat/event v1 + /stat/alarm ────────────────
+            new_blocks, new_threats = self._collect_from_stat_event()
+            logger.info(
+                "Events processed (v1) — {} new blocks, {} new threats",
+                new_blocks, new_threats,
+            )
+            return
+
+        logger.info(
+            "Events processed (system-log) — {} new firewall blocks", new_blocks
+        )
+
+    def _collect_from_system_log(self) -> Optional[int]:
+        """
+        Coleta eventos do system-log v2 com paginação por cursor de timestamp.
+
+        O servidor ignora pageNum/offset — sempre retorna os eventos mais recentes.
+        Paginamos recuando o cursor timestampTo: a cada página usamos o timestamp
+        do evento mais antigo como limite superior da próxima requisição.
+
+        Retorna o número de novos registros inseridos,
+        ou None se o endpoint não estiver disponível (firmware antigo).
+        """
+        last_ts_raw  = self._db.get_last_event_timestamp()  # bruto (s ou ms)
+        is_first_run = last_ts_raw is None
+
+        # Margem retroativa: 5 s ou 5 000 ms para não perder eventos no limite
+        if last_ts_raw is not None:
+            margin  = 5_000 if last_ts_raw > 1_000_000_000_000 else 5
+            ts_from = last_ts_raw - margin
+        else:
+            ts_from = None
+
+        page_size     = 500
+        total_new     = 0
+        newest_ts_raw = last_ts_raw or 0
+        cursor_ts_to: Optional[int] = None  # None = sem limite (mais recentes)
+        page_count    = 0
+        MAX_PAGES     = 300                  # 300 × 500 = 150 000 eventos máx.
+
+        if is_first_run:
+            logger.info("Primeira coleta via system-log — importando histórico completo…")
+
+        while page_count < MAX_PAGES:
+            events, raw_total = self._api.get_system_log(
+                categories=["SECURITY"],
+                page_size=page_size,
+                page_num=1,          # mantemos por compatibilidade; servidor ignora
+                ts_from=ts_from,
+                ts_to=cursor_ts_to,
+            )
+
+            # Primeira página vazia = endpoint inexistente → sinaliza fallback v1
+            if page_count == 0 and not events:
+                return None
+
+            if page_count == 0 and events:
+                logger.debug("system-log — chaves do evento: {}", list(events[0].keys()))
+                if is_first_run:
+                    logger.info(
+                        "system-log — {} eventos disponíveis. "
+                        "Importando em páginas de {} eventos…",
+                        raw_total, page_size,
+                    )
+
+            if not events:
+                break  # sem mais eventos neste intervalo
+
+            # ── Processa página ──────────────────────────────────────────
+            oldest_raw_in_page: Optional[int] = None
+            parsed_batch: List[Dict[str, Any]] = []
+
+            for event in events:
+                parsed = self._parse_syslog_block(event)
+                if parsed:
+                    parsed_batch.append(parsed)
+
+                raw_ts = self._extract_raw_ts(event)
+                if raw_ts:
+                    if raw_ts > newest_ts_raw:
+                        newest_ts_raw = raw_ts
+                    if oldest_raw_in_page is None or raw_ts < oldest_raw_in_page:
+                        oldest_raw_in_page = raw_ts
+
+            new_in_page = self._db.batch_insert_firewall_blocks(parsed_batch)
+            total_new  += new_in_page
+            page_count += 1
+
+            logger.info(
+                "system-log página {} — {} eventos, {} novos (acumulado: {})",
+                page_count, len(events), new_in_page, total_new,
+            )
+
+            # Página incompleta = última disponível neste intervalo → encerra
+            if len(events) < page_size:
+                break
+
+            # Avança cursor para antes do evento mais antigo desta página
+            if oldest_raw_in_page is not None:
+                cursor_ts_to = oldest_raw_in_page - 1
+            else:
+                break
+
+        # Persiste cursor para a próxima coleta incremental
+        if newest_ts_raw > (last_ts_raw or 0):
+            self._db.set_last_event_timestamp(newest_ts_raw)
+
+        return total_new
+
+    def _extract_raw_ts(self, event: Dict[str, Any]) -> Optional[int]:
+        """
+        Retorna o timestamp BRUTO do evento como inteiro, sem converter entre
+        segundos e milissegundos — preserva o formato nativo do servidor para
+        uso direto como cursor de paginação (timestampTo).
+        """
+        for key in ("timestamp", "time", "ts"):
+            v = event.get(key)
+            if isinstance(v, (int, float)) and v > 0:
+                return int(v)
+        # Fallback: ISO 8601 → segundos Unix
+        for key in ("datetime", "created_at", "date"):
+            v = event.get(key)
+            if isinstance(v, str) and v:
+                try:
+                    dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                    return int(dt.timestamp())
+                except ValueError:
+                    pass
+        return None
+
+    def _raw_ts_to_datetime(self, raw_ts: int) -> datetime:
+        """
+        Converte timestamp bruto (segundos ou milissegundos) para datetime UTC.
+        Auto-detecta: > 10^12 → ms; caso contrário → segundos.
+        """
+        if raw_ts > 1_000_000_000_000:
+            return datetime.fromtimestamp(raw_ts / 1000, tz=timezone.utc).replace(tzinfo=None)
+        return datetime.fromtimestamp(raw_ts, tz=timezone.utc).replace(tzinfo=None)
+
+    def _extract_event_ts_ms(self, event: Dict[str, Any]) -> Optional[int]:
+        """Legado — mantido para compatibilidade. Use _extract_raw_ts() + _raw_ts_to_datetime()."""
+        raw = self._extract_raw_ts(event)
+        if raw is None:
+            return None
+        # Normaliza para ms
+        return raw if raw > 1_000_000_000_000 else raw * 1000
+
+    def _parse_syslog_block(
+        self, event: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Converte um evento do system-log v2 no formato interno de FirewallBlock.
+
+        Estrutura real (UniFi OS 5.x / Network 9+):
+          - message_raw  : template com variáveis "{CHAVE_MAIÚSCULA}"
+          - parameters   : dict onde cada chave é uma variável do template,
+                           e cada valor é {"id": "...", "name": "..."}
+              SRC_CLIENT → {"id": "MAC", "ip": "10.x.x.x", "name": "Dispositivo"}
+              DST_IP     → {"id": "95.100.93.235", "name": "95.100.93.235"}
+              TRIGGER    → {"id": "uuid", "name": "Block Stream"}
+          - target       : NOME de uma chave em parameters (ex: "TRIGGER"), NÃO um IP
+          - severity     : "MEDIUM" / "HIGH" / "LOW" / "CRITICAL"  (maiúsculo)
+          - type         : "CONTENT_FILTERING_AND_RESTRICTIONS" → categoria
+        """
+        # ── ID de deduplicação ────────────────────────────────────────
+        raw_id = (
+            event.get("id")
+            or event.get("_id")
+            or event.get("uuid")
+            or event.get("eventId")
+        )
+        if not raw_id:
+            return None
+
+        # ── Timestamp ─────────────────────────────────────────────────
+        raw_ts = self._extract_raw_ts(event)
+        ts = self._raw_ts_to_datetime(raw_ts) if raw_ts else datetime.utcnow()
+
+        # ── Template de mensagem (não preenchido ainda) ───────────────
+        message_template = (
+            event.get("message_raw")
+            or event.get("message")
+            or event.get("msg")
+            or event.get("title_raw")
+            or ""
+        )
+
+        # ── Severidade (system-log v2 usa maiúsculo) ──────────────────
+        raw_sev = str(event.get("severity") or event.get("level") or "MEDIUM").upper()
+        _SEV_MAP = {
+            "LOW": "low", "MEDIUM": "medium", "HIGH": "high", "CRITICAL": "critical",
+            "INFO": "low", "WARN": "medium", "WARNING": "medium", "ERROR": "high",
+        }
+        severity = _SEV_MAP.get(raw_sev, "medium")
+
+        # ── Parameters: dict de template-variables UPPERCASE ──────────
+        # Cada valor é {"id": "identificador", "name": "nome legível", ...}
+        params: Dict[str, Any] = event.get("parameters") or {}
+
+        # Fonte — SRC_CLIENT: id=MAC, ip=IP, name=nome do dispositivo
+        src_client = params.get("SRC_CLIENT") or {}
+        if isinstance(src_client, dict):
+            src_ip: Optional[str] = src_client.get("ip") or src_client.get("ipAddr")
+            _mac_id = str(src_client.get("id") or "")
+            src_mac_raw: Optional[str] = _mac_id if ":" in _mac_id else None
+            param_client_name: Optional[str] = (
+                src_client.get("name") or src_client.get("hostname")
+            )
+        else:
+            src_ip = None
+            src_mac_raw = None
+            param_client_name = None
+
+        # Destino — DST_IP: id=endereço IP de destino
+        dst_ip: Optional[str] = None
+        for _dst_key in ("DST_IP", "DESTINATION", "DEST_IP", "TARGET_IP", "DST"):
+            _dst_obj = params.get(_dst_key)
+            if isinstance(_dst_obj, dict):
+                _ip_val = _dst_obj.get("id") or _dst_obj.get("name")
+                if _ip_val:
+                    dst_ip = str(_ip_val)
+                    break
+
+        # Porta de destino — DST_PORT
+        dst_port_raw: Optional[Any] = None
+        for _port_key in ("DST_PORT", "DESTINATION_PORT", "PORT"):
+            _port_obj = params.get(_port_key)
+            if _port_obj:
+                dst_port_raw = (
+                    _port_obj.get("id") if isinstance(_port_obj, dict) else _port_obj
+                )
+                break
+
+        # Regra / política — TRIGGER: name=nome da regra que disparou o bloqueio
+        rule_name: Optional[str] = None
+        for _rule_key in ("TRIGGER", "RULE", "POLICY", "FIREWALL_RULE",
+                          "CONTENT_FILTER", "ACCESS_CONTROL"):
+            _rule_obj = params.get(_rule_key)
+            if isinstance(_rule_obj, dict) and _rule_obj.get("name"):
+                rule_name = _rule_obj["name"]
+                break
+
+        # Protocolo — PROTOCOL
+        protocol: Optional[Any] = None
+        _proto_obj = params.get("PROTOCOL") or params.get("IP_PROTOCOL")
+        if _proto_obj:
+            protocol = (
+                _proto_obj.get("name") if isinstance(_proto_obj, dict) else str(_proto_obj)
+            )
+
+        # ── Preenche template com valores reais dos parameters ────────
+        # "{SRC_CLIENT} was blocked..." → "Galaxy-A14-5G was blocked..."
+        message = message_template
+        for _pkey, _pval in params.items():
+            _display = (
+                (_pval.get("name") or _pval.get("id") or _pkey)
+                if isinstance(_pval, dict)
+                else str(_pval)
+            )
+            message = message.replace("{" + _pkey + "}", str(_display))
+
+        # ── Fallback: campos camelCase no nível raiz (firmware antigo) ──
+        if not src_ip:
+            src_ip = (
+                event.get("srcIp") or event.get("src_ip")
+                or event.get("sourceIp") or event.get("clientIp")
+            )
+        if not src_mac_raw:
+            src_mac_raw = (
+                event.get("srcMac") or event.get("src_mac")
+                or event.get("sourceMac") or event.get("deviceMac")
+            )
+            _src_field = event.get("source")
+            if isinstance(_src_field, dict):
+                src_ip      = src_ip      or _src_field.get("ip")
+                src_mac_raw = src_mac_raw or _src_field.get("mac")
+        if not dst_ip:
+            dst_ip = (
+                event.get("dstIp") or event.get("dst_ip")
+                or event.get("destinationIp")
+            )
+            _dst_field = event.get("destination")
+            if isinstance(_dst_field, dict):
+                dst_ip = dst_ip or _dst_field.get("ip")
+        if not rule_name:
+            rule_name = (
+                event.get("ruleName") or event.get("rule_name")
+                or event.get("policy")
+            )
+        # IDS/IPS intrusion events have no named rule — assign a synthetic label
+        if not rule_name and "intrusion" in (message or "").lower():
+            rule_name = "IDS/IPS Detection"
+        if not protocol:
+            protocol = (
+                event.get("protocol") or event.get("proto")
+                or event.get("ipProtocol")
+            )
+        if isinstance(protocol, int):
+            protocol = {6: "tcp", 17: "udp", 1: "icmp"}.get(protocol, str(protocol))
+
+        # ── Normalização ──────────────────────────────────────────────
+        src_mac  = src_mac_raw.lower() if isinstance(src_mac_raw, str) else None
+        dst_port = int(dst_port_raw) if dst_port_raw else None
+
+        # ── Nome do cliente ───────────────────────────────────────────
+        # Prefere nome do parameters["SRC_CLIENT"]["name"] sobre lookup de MAC
+        client_name = param_client_name or self._resolve_client_name(src_mac, src_ip)
+
+        # ── Tipo de regra e categoria ─────────────────────────────────
+        rule_type = AuditEngine.classify_rule_type_syslog(event, rule_name or "")
+        category  = AuditEngine.extract_category_syslog(event, rule_name or "", message)
+
+        return {
+            "raw_event_id": str(raw_id),
+            "timestamp":    ts,
+            "client_mac":   src_mac,
+            "client_ip":    src_ip,
+            "client_name":  client_name,
+            "rule_name":    rule_name,
+            "rule_type":    rule_type,
+            "destination":  dst_ip,
+            "dst_port":     dst_port,
+            "protocol":     str(protocol).lower() if protocol else None,
+            "category":     category,
+            "severity":     severity,
+            "raw_message":  message[:500] if message else None,
+            "source":       "system_log",
+        }
+
+    # ------------------------------------------------------------------
+    # Fallback: coleta via /stat/event v1 (firmware legado)
+    # ------------------------------------------------------------------
+
+    def _collect_from_stat_event(self) -> Tuple[int, int]:
+        """Coleta via /stat/event e /stat/alarm (firmware ≤ 7.x)."""
+        events = self._api.get_events(limit=self._limit)
+        alarms = self._api.get_alarms()
+
+        new_blocks  = 0
+        new_threats = 0
+
+        for event in events:
+            key = event.get("key", "")
+            if UniFiAPIClient.is_block_event(key):
+                if self._persist_block_v1(event):
+                    new_blocks += 1
+            elif UniFiAPIClient.is_threat_event(key):
+                if self._persist_threat_v1(event):
+                    new_threats += 1
+
+        for alarm in alarms:
+            if self._persist_threat_v1(alarm, from_alarm=True):
+                new_threats += 1
+
+        return new_blocks, new_threats
+
+    def _persist_block_v1(self, event: Dict[str, Any]) -> bool:
+        raw_id = event.get("_id")
+        if not raw_id:
+            return False
+
+        mac  = (event.get("src_mac") or event.get("client_mac") or "").lower() or None
+        ip   = event.get("src") or event.get("client_ip")
+        name = self._resolve_client_name(mac, ip)
+
+        return self._db.insert_firewall_block({
+            "raw_event_id": raw_id,
+            "timestamp":    self._parse_timestamp(event),
+            "client_mac":   mac,
+            "client_ip":    ip,
+            "client_name":  name,
+            "rule_name":    event.get("rule_name") or event.get("name"),
+            "rule_type":    AuditEngine.classify_rule_type(event),
+            "destination":  event.get("dst") or event.get("dest_ip"),
+            "dst_port":     event.get("dst_port") or event.get("dstport"),
+            "protocol":     self._proto_str(event.get("proto")),
+            "category":     AuditEngine.extract_category(event),
+            "severity":     AuditEngine.extract_severity(event),
+            "raw_message":  event.get("msg", "")[:500] if event.get("msg") else None,
+            "source":       "stat_event",
+        })
+
+    def _persist_threat_v1(
+        self, event: Dict[str, Any], from_alarm: bool = False
+    ) -> bool:
+        raw_id = event.get("_id")
+        if not raw_id:
+            return False
+
+        mac  = (event.get("src_mac") or event.get("client_mac") or "").lower() or None
+        ip   = event.get("src") or event.get("client_ip")
+        name = self._resolve_client_name(mac, ip)
+
+        return self._db.insert_threat({
+            "raw_event_id": raw_id,
+            "timestamp":    self._parse_timestamp(event),
+            "client_mac":   mac,
+            "client_ip":    ip,
+            "client_name":  name,
+            "threat_type":  event.get("threat_type") or event.get("key") or "IPS",
+            "severity":     AuditEngine.extract_severity(event),
+            "description":  event.get("msg") or event.get("message"),
+            "action_taken": event.get("action") or event.get("action_taken"),
+        })
+
+    # ------------------------------------------------------------------
+    # Step 2b: Client snapshots (radio/wired stats per active client)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_wireless_device(c: dict) -> bool:
+        """
+        Detecta se um cliente é wireless usando múltiplas heurísticas.
+
+        Prioridade:
+          1. Campos diretos de RF (signal, radio, ap_mac) — mais confiável
+          2. Tipo v1 da Integrations API (_v1_type == 'WIRELESS')
+          3. Hostname pattern — fallback quando firmware reporta tudo como wired
+        """
+        # 1. Campos de rádio
+        if (c.get("signal") is not None
+                or c.get("radio") or c.get("radio_proto")
+                or c.get("ap_mac")):
+            return True
+        # 2. Tipo v1
+        if c.get("_v1_type") == "WIRELESS":
+            return True
+        # 3. Hostname heurístico — o firmware UDM-Pro marca tudo como wired
+        hostname = (c.get("hostname") or c.get("name") or "").lower()
+        vendor   = (c.get("oui") or "").lower()
+        from src.audit_engine import AuditEngine
+        dtype = AuditEngine.infer_device_type(hostname=hostname, vendor=vendor)
+        return dtype in ("phone", "tablet")
+
+    def _collect_client_snapshots(self) -> None:
+        active = self._api.get_active_clients()
+        records = []
+        wired_skipped = 0
+        _RADIO_MAP = {"ng": "2.4 GHz", "na": "5 GHz", "6e": "6 GHz"}
+        for c in active:
+            mac = (c.get("mac") or "").lower()
+            if not mac:
+                continue
+            is_wireless = self._is_wireless_device(c)
+            if not is_wireless:
+                wired_skipped += 1
+                continue
+            radio_raw = c.get("radio", "")
+            radio_band = _RADIO_MAP.get(radio_raw, radio_raw or "Wi-Fi")
+            tx_rate_kbps = c.get("tx_rate")
+            rx_rate_kbps = c.get("rx_rate")
+            records.append({
+                "client_mac":    mac,
+                "signal":        c.get("signal"),
+                "noise":         c.get("noise"),
+                "tx_rate":       (tx_rate_kbps / 1000) if tx_rate_kbps else None,
+                "rx_rate":       (rx_rate_kbps / 1000) if rx_rate_kbps else None,
+                "satisfaction":  c.get("satisfaction"),
+                "tx_bytes_rate": c.get("tx_bytes-r"),
+                "rx_bytes_rate": c.get("rx_bytes-r"),
+                "ap_mac":        (c.get("ap_mac") or "").lower() or None,
+                "radio_band":    radio_band,
+                "channel":       c.get("channel"),
+                "essid":         c.get("essid"),
+                "is_wired":      False,
+                "uptime_sec":    c.get("uptime"),
+            })
+        logger.info(
+            "Client snapshots: {} wireless salvas, {} cabeados ignorados (total API: {})",
+            len(records), wired_skipped, len(active),
+        )
+        if records:
+            self._db.insert_client_snapshots(records)
+
+    # ------------------------------------------------------------------
+    # Step 5b: AP stats snapshot
+    # ------------------------------------------------------------------
+
+    def _collect_ap_stats(self) -> None:
+        devices = self._api.get_devices()
+        ts = datetime.utcnow()
+        count = 0
+        for dev in devices:
+            mac = (dev.get("mac") or "").lower()
+            if not mac:
+                continue
+            model      = dev.get("model") or ""
+            dev_role   = AuditEngine.classify_unifi_model(model)
+
+            radio_stats = dev.get("radio_table_stats") or dev.get("radio_table") or []
+            clients_24g = clients_5g = clients_6g = 0
+            channel_24g = channel_5g = channel_6g = None
+            for radio in radio_stats:
+                # "name" é o slot físico do rádio (wifi0/wifi1/wifi2); a banda real
+                # (ng/na/6e) vem no campo "radio" — bug descoberto com os U7 Pro Max.
+                band = radio.get("radio") or radio.get("name", "")
+                n_sta = radio.get("num_sta") or radio.get("user-num_sta", 0)
+                ch = radio.get("channel")
+                if band == "ng":
+                    clients_24g = n_sta
+                    channel_24g = ch
+                elif band == "na":
+                    clients_5g = n_sta
+                    channel_5g = ch
+                elif band in ("6e", "6g"):
+                    clients_6g = n_sta
+                    channel_6g = ch
+            self._db.insert_ap_stat({
+                "timestamp":       ts,
+                "mac":             mac,
+                "name":            dev.get("name") or dev.get("hostname"),
+                "model":           model,
+                "ip":              dev.get("ip"),
+                "device_role":     dev_role,
+                "num_clients":     dev.get("num_sta", 0),
+                "num_clients_24g": clients_24g,
+                "num_clients_5g":  clients_5g,
+                "num_clients_6g":  clients_6g,
+                "tx_bytes_rate":   dev.get("tx_bytes-r"),
+                "rx_bytes_rate":   dev.get("rx_bytes-r"),
+                "satisfaction":    dev.get("satisfaction"),
+                "uptime_sec":      dev.get("uptime"),
+                "channel_24g":     channel_24g,
+                "channel_5g":      channel_5g,
+                "channel_6g":      channel_6g,
+            })
+            count += 1
+        logger.debug("AP/device stats saved: {} devices", count)
+
+    # ------------------------------------------------------------------
+    # Step 5c: Rogue AP scan
+    # ------------------------------------------------------------------
+
+    def _collect_rogue_aps(self) -> None:
+        rogue_list = self._api.get_rogue_aps()
+        for r in rogue_list:
+            bssid = (r.get("bssid") or r.get("mac") or "").lower()
+            if not bssid:
+                continue
+            self._db.upsert_rogue_ap({
+                "bssid":    bssid,
+                "ssid":     r.get("ssid"),
+                "channel":  r.get("channel"),
+                "signal":   r.get("rssi") or r.get("signal"),
+                "security": r.get("security") or r.get("security_proto"),
+                "is_rogue": r.get("is_rogue", False),
+                "ap_mac":   (r.get("ap_mac") or "").lower() or None,
+            })
+        if rogue_list:
+            logger.debug("Rogue APs updated: {} entries", len(rogue_list))
+
+    # ------------------------------------------------------------------
+    # Step 4: DPI traffic snapshot
+    # ------------------------------------------------------------------
+
+    def _collect_traffic_flows(self) -> None:
+        """
+        Coleta a amostra de flows recentes (cliente, destino/domínio,
+        app/serviço, allow/blocked) via endpoint não-oficial `traffic-flows`.
+
+        Ver docstring de `UniFiAPIClient.get_traffic_flows` e do modelo
+        `TrafficFlow` para as limitações conhecidas (sem paginação real,
+        sem filtro de tempo, amostra de ~50 flows mais recentes por ciclo).
+        """
+        try:
+            flows = self._api.get_traffic_flows()
+        except Exception as exc:
+            logger.debug("Traffic flows: erro não-crítico ao coletar: {}", exc)
+            return
+        if not flows:
+            return
+
+        records: List[Dict] = []
+        for f in flows:
+            flow_id = f.get("id")
+            start_ms = f.get("flow_start_time")
+            if not flow_id or not start_ms:
+                continue
+            source      = f.get("source") or {}
+            destination = f.get("destination") or {}
+            in_net      = f.get("in") or {}
+            out_net     = f.get("out") or {}
+            traffic     = f.get("traffic_data") or {}
+            policies    = f.get("policies") or []
+            domains     = destination.get("domains") or []
+
+            records.append({
+                "flow_id":       str(flow_id),
+                "timestamp":     datetime.utcfromtimestamp(start_ms / 1000),
+                "duration_ms":   f.get("duration_milliseconds"),
+                "client_mac":    (source.get("mac") or source.get("id") or "").lower() or None,
+                "client_name":   source.get("client_name") or source.get("host_name"),
+                "client_ip":     source.get("ip"),
+                "network_name":  source.get("network_name") or in_net.get("network_name"),
+                "wan_name":      out_net.get("network_name"),
+                "dst_ip":        destination.get("ip"),
+                "dst_domain":    domains[0] if domains else None,
+                "dst_port":      destination.get("port"),
+                "protocol":      f.get("protocol"),
+                "service":       f.get("service"),
+                "action":        f.get("action"),
+                "policy_name":   policies[0].get("name") if policies else None,
+                "bytes_total":   traffic.get("bytes_total", 0),
+                "packets_total": traffic.get("packets_total", 0),
+            })
+
+        if records:
+            inserted = self._db.batch_insert_traffic_flows(records)
+            if inserted:
+                logger.info("Traffic flows: {} novos (amostra de {} recebidos)", inserted, len(flows))
+
+    def _collect_dpi(self) -> None:
+        dpi_data = self._api.get_dpi_stats()
+        if not dpi_data:
+            logger.debug(
+                "DPI: /stat/dpi retornou vazio. "
+                "Verifique se Deep Packet Inspection está habilitado em "
+                "UniFi → Settings → Traffic Management → DPI."
+            )
+            return
+
+        records: List[Dict] = []
+
+        for client_dpi in dpi_data:
+            mac = (client_dpi.get("mac") or "").lower()
+            if not mac:
+                continue
+
+            for cat_entry in client_dpi.get("by_cat", []):
+                cat_id = cat_entry.get("cat", 0)
+                records.append({
+                    "client_mac":  mac,
+                    "category":    UniFiAPIClient.dpi_category_name(cat_id),
+                    "application": "",
+                    "rx_bytes":    cat_entry.get("rx_bytes", 0),
+                    "tx_bytes":    cat_entry.get("tx_bytes", 0),
+                })
+
+            for app_entry in client_dpi.get("by_app", []):
+                cat_id = app_entry.get("cat", 0)
+                records.append({
+                    "client_mac":  mac,
+                    "category":    UniFiAPIClient.dpi_category_name(cat_id),
+                    "application": app_entry.get("app", ""),
+                    "rx_bytes":    app_entry.get("rx_bytes", 0),
+                    "tx_bytes":    app_entry.get("tx_bytes", 0),
+                })
+
+        if records:
+            self._db.insert_dpi_snapshot(records)
+            logger.info("DPI snapshot saved: {} entries para {} dispositivos",
+                        len(records), len(dpi_data))
+
+    # ------------------------------------------------------------------
+    # Utility
+    # ------------------------------------------------------------------
+
+    def _resolve_client_name(
+        self, mac: Optional[str], ip: Optional[str]
+    ) -> Optional[str]:
+        if mac:
+            return self._client_map.get(mac.lower())
+        return None
+
+    def _parse_timestamp(self, event: Dict[str, Any]) -> datetime:
+        raw = event.get("datetime") or event.get("time")
+        if not raw:
+            return datetime.utcnow()
+        try:
+            if isinstance(raw, (int, float)):
+                return datetime.fromtimestamp(raw, tz=timezone.utc).replace(tzinfo=None)
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        except (ValueError, OSError):
+            return datetime.utcnow()
+
+    @staticmethod
+    def _proto_str(proto: Any) -> Optional[str]:
+        mapping = {"6": "tcp", "17": "udp", "1": "icmp"}
+        if proto is None:
+            return None
+        return mapping.get(str(proto), str(proto))
+
+    # ------------------------------------------------------------------
+    # Device statistics — CPU, memory, temperature, speedtest
+    # Reads from /stat/device (legacy API — no API Key needed)
+    # ------------------------------------------------------------------
+
+    def _collect_device_statistics(self) -> None:
+        """
+        Coleta CPU, memória, temperatura e uptime de todos os dispositivos UniFi
+        a partir do endpoint legado /stat/device.
+
+        Campos extraídos do JSON:
+          sys_stats.cpu        → cpu_utilization_pct
+          sys_stats.mem        → memory_utilization_pct
+          temperatures[]       → temp_cpu, temp_board, temp_phy
+          uplink.xput_down     → speedtest download (Mbps)
+          uplink.xput_up       → speedtest upload  (Mbps)
+          uplink.speedtest_ping→ speedtest ping    (ms)
+        """
+        devices = self._api.get_devices()
+        if not devices:
+            logger.debug("Nenhum dispositivo disponível para coleta de estatísticas")
+            return
+
+        ts = datetime.utcnow()
+        speedtest_records: List[Dict] = []
+
+        # Enriquecer com dados da Integrations API (load averages, UUID de dispositivo)
+        # macAddress vem com ':' na API legacy e pode vir com '-' ou ':' na integrations
+        integ_stats: Dict[str, Dict] = {}
+        try:
+            integ_devices = self._api.get_devices_integrations()
+            for idev in integ_devices:
+                raw_mac = idev.get("macAddress") or ""
+                imac = raw_mac.lower().replace("-", ":").replace(".", ":")
+                iuuid = idev.get("id")
+                if imac and iuuid:
+                    stats = self._api.get_device_statistics_latest(iuuid)
+                    if stats:
+                        integ_stats[imac] = stats
+        except Exception as exc:
+            logger.debug("Integrations device stats indisponível: {}", exc)
+
+        for dev in devices:
+            mac = (dev.get("mac") or "").lower()
+            if not mac:
+                continue
+
+            # ── CPU / memória ────────────────────────────────────────────
+            # UniFi Network API uses "system-stats" (with hyphen) as the key
+            sys_stats = dev.get("system-stats") or dev.get("sys_stats") or {}
+            cpu_pct = None
+            mem_pct = None
+            try:
+                raw_cpu = sys_stats.get("cpu")
+                raw_mem = sys_stats.get("mem")
+                if raw_cpu is not None:
+                    cpu_pct = float(raw_cpu)
+                if raw_mem is not None:
+                    mem_pct = float(raw_mem)
+            except (TypeError, ValueError):
+                pass
+
+            # ── Temperatura ──────────────────────────────────────────────
+            temp_cpu = temp_board = temp_phy = None
+            for t in dev.get("temperatures") or []:
+                t_type = str(t.get("type", "")).lower()
+                t_val  = t.get("value")
+                if t_val is None:
+                    continue
+                try:
+                    t_val = float(t_val)
+                except (TypeError, ValueError):
+                    continue
+                if t_type == "cpu":
+                    temp_cpu = t_val
+                elif t_type == "board":
+                    # UniFi names: "Local" and "PHY" are both board-type
+                    t_name = str(t.get("name", "")).lower()
+                    if "phy" in t_name:
+                        temp_phy = t_val
+                    else:
+                        temp_board = t_val
+
+            # ── Rádio: TX retries por banda ──────────────────────────────
+            tx_retries_24g = tx_retries_5g = tx_retries_6g = None
+            freq_24g = freq_5g = freq_6g = None
+            for radio in dev.get("radio_table_stats") or []:
+                # "name" é o slot físico (wifi0/wifi1/wifi2); a banda real vem em "radio".
+                band = radio.get("radio") or radio.get("name", "")
+                # tx_retries is a running counter; use satisfaction as quality proxy
+                retries = radio.get("tx_retries")
+                tx_pkts = radio.get("tx_packets") or radio.get("tx_pkts")
+                if retries and tx_pkts and tx_pkts > 0:
+                    pct = round(retries / tx_pkts * 100, 2)
+                else:
+                    pct = None
+                freq = radio.get("current_freq") or radio.get("freq")
+                try:
+                    freq = float(freq) / 1000 if freq and float(freq) > 1000 else (float(freq) if freq else None)
+                except (TypeError, ValueError):
+                    freq = None
+                if band == "ng":
+                    tx_retries_24g, freq_24g = pct, freq
+                elif band == "na":
+                    tx_retries_5g, freq_5g = pct, freq
+                elif band in ("6e", "6g"):
+                    tx_retries_6g, freq_6g = pct, freq
+
+            # ── Speedtest (embedded in uplink) ───────────────────────────
+            uplink = dev.get("uplink") or {}
+            sp_down = uplink.get("xput_down")   # Mbps float
+            sp_up   = uplink.get("xput_up")     # Mbps float
+            sp_ping = uplink.get("speedtest_ping") or uplink.get("latency")
+            if sp_down or sp_up:
+                speedtest_records.append({
+                    "interface":     "WAN",
+                    "ping_ms":       float(sp_ping) if sp_ping else None,
+                    "download_mbps": float(sp_down) if sp_down else None,
+                    "upload_mbps":   float(sp_up)   if sp_up   else None,
+                    "wan_ip":        uplink.get("ip") or dev.get("wan1", {}).get("ip"),
+                    "timestamp":     ts,
+                })
+
+            # Enriquecer com dados da Integrations API quando disponível
+            istats = integ_stats.get(mac) or {}
+            if istats:
+                if cpu_pct is None and istats.get("cpuUtilizationPct") is not None:
+                    cpu_pct = float(istats["cpuUtilizationPct"])
+                if mem_pct is None and istats.get("memoryUtilizationPct") is not None:
+                    mem_pct = float(istats["memoryUtilizationPct"])
+
+            uptime = dev.get("uptime")
+            if not uptime and istats.get("uptimeSec"):
+                uptime = istats["uptimeSec"]
+
+            last_hb: Optional[datetime] = None
+            raw_hb = istats.get("lastHeartbeatAt")
+            if raw_hb:
+                try:
+                    last_hb = datetime.fromisoformat(
+                        str(raw_hb).replace("Z", "+00:00")
+                    ).replace(tzinfo=None)
+                except (ValueError, AttributeError):
+                    pass
+
+            self._db.insert_device_stat({
+                "device_mac":            mac,
+                "device_name":           dev.get("name") or dev.get("hostname"),
+                "device_model":          dev.get("model"),
+                "device_ip":             dev.get("ip"),
+                "cpu_utilization_pct":   cpu_pct,
+                "memory_utilization_pct": mem_pct,
+                "load_average_1min":     istats.get("loadAverage1Min"),
+                "load_average_5min":     istats.get("loadAverage5Min"),
+                "load_average_15min":    istats.get("loadAverage15Min"),
+                "uptime_sec":            uptime,
+                "last_heartbeat_at":     last_hb,
+                "temp_cpu":              temp_cpu,
+                "temp_board":            temp_board,
+                "temp_phy":              temp_phy,
+                "tx_retries_pct_24g":    tx_retries_24g,
+                "tx_retries_pct_5g":     tx_retries_5g,
+                "tx_retries_pct_6g":     tx_retries_6g,
+                "frequency_24g":         freq_24g,
+                "frequency_5g":          freq_5g,
+                "frequency_6g":          freq_6g,
+                "tx_rate_bps":           istats.get("uplink", {}).get("txRateBps") or dev.get("tx_bytes-r"),
+                "rx_rate_bps":           istats.get("uplink", {}).get("rxRateBps") or dev.get("rx_bytes-r"),
+                "timestamp":             ts,
+            })
+
+        logger.debug("Device statistics snapshot saved for {} devices", len(devices))
+
+        # Persist speedtest only when new values differ from last known result
+        if speedtest_records:
+            last = self._db.get_latest_speedtest()
+            latest = speedtest_records[0]
+            if (
+                last is None
+                or last.get("download_mbps") != latest.get("download_mbps")
+                or last.get("upload_mbps")   != latest.get("upload_mbps")
+            ):
+                self._db.insert_speedtest_result(latest)
+                logger.info(
+                    "Speedtest result: ↓{:.1f} Mbps  ↑{:.1f} Mbps  ping {:.0f} ms",
+                    latest.get("download_mbps") or 0,
+                    latest.get("upload_mbps")   or 0,
+                    latest.get("ping_ms")        or 0,
+                )
+
+    # ------------------------------------------------------------------
+    # Port statistics — per-port rx/tx bytes, errors, drops
+    # ------------------------------------------------------------------
+
+    def _collect_port_stats(self) -> None:
+        """
+        Coleta estatísticas por porta de todos os dispositivos UniFi
+        (switches, gateways) a partir do campo port_table em /stat/device.
+        """
+        devices = self._api.get_devices()
+        if not devices:
+            return
+
+        for dev in devices:
+            mac = (dev.get("mac") or "").lower()
+            if not mac:
+                continue
+            port_table = dev.get("port_table") or []
+            if not port_table:
+                continue
+
+            records: List[Dict] = []
+            for port in port_table:
+                port_idx = port.get("port_idx") or port.get("ifindex")
+                if port_idx is None:
+                    continue
+
+                # PoE power: may be in mW or W depending on firmware
+                poe_raw = port.get("poe_power")
+                poe_w: Optional[float] = None
+                if poe_raw is not None:
+                    try:
+                        poe_w = float(poe_raw)
+                        if poe_w > 500:   # likely in mW
+                            poe_w /= 1000
+                    except (TypeError, ValueError):
+                        pass
+
+                records.append({
+                    "device_mac":   mac,
+                    "port_idx":     int(port_idx),
+                    "port_name":    port.get("name") or port.get("ifname"),
+                    "speed":        port.get("speed"),
+                    "is_up":        bool(port.get("up", False)),
+                    "rx_bytes":     port.get("rx_bytes"),
+                    "tx_bytes":     port.get("tx_bytes"),
+                    "rx_bytes_rate": port.get("rx_bytes-r"),
+                    "tx_bytes_rate": port.get("tx_bytes-r"),
+                    "rx_errors":    port.get("rx_errors"),
+                    "tx_errors":    port.get("tx_errors"),
+                    "rx_dropped":   port.get("rx_dropped"),
+                    "tx_dropped":   port.get("tx_dropped"),
+                    "rx_multicast": port.get("rx_multicast"),
+                    "poe_power_w":  poe_w,
+                })
+
+            if records:
+                self._db.insert_port_stats(records)
+
+        logger.debug("Port stats collected for {} devices", len(devices))
+
+    # ------------------------------------------------------------------
+    # Network statistics — per-VLAN client count and traffic
+    # ------------------------------------------------------------------
+
+    def _collect_network_statistics(self) -> None:
+        """
+        Coleta estatísticas de tráfego e clientes para todas as redes configuradas.
+        Usa Integrations API se disponível; cai para /rest/networkconf (legado, sem tráfego).
+
+        Para a contagem de clientes: quando a Integrations API não retorna num_clients
+        (firmware antigo ou permissão insuficiente), conta diretamente de /stat/sta
+        agrupando clientes por networkconf_id / network name.
+        """
+        networks = self._api.get_networks()
+        if not networks:
+            logger.debug("Nenhuma rede disponível")
+            return
+
+        # Conta clientes ativos por rede a partir de /stat/sta (fallback confiável)
+        # Integrations API às vezes retorna num_clients=0 mesmo com clientes online.
+        active_clients = self._api.get_active_clients()
+        clients_by_id:   Dict[str, int] = {}  # networkconf_id → count
+        clients_by_name: Dict[str, int] = {}  # network name   → count
+        for c in active_clients:
+            nid  = c.get("networkconf_id") or c.get("vlanconf_id")
+            nname = c.get("network") or c.get("essid")
+            if nid:
+                clients_by_id[nid] = clients_by_id.get(nid, 0) + 1
+            if nname:
+                clients_by_name[nname] = clients_by_name.get(nname, 0) + 1
+
+        ts = datetime.utcnow()
+        for network in networks:
+            network_name = network.get("name")
+            if not network_name:
+                continue
+
+            # Prefere o num_clients da Integrations API; se for 0 ou ausente,
+            # usa contagem direta de /stat/sta
+            api_count = network.get("num_clients") or 0
+            if not api_count:
+                nid = network.get("_id") or network.get("id")
+                api_count = (
+                    clients_by_id.get(nid, 0) if nid else 0
+                ) or clients_by_name.get(network_name, 0)
+
+            self._db.insert_network_stat({
+                "network_name":   network_name,
+                "network_id":     network.get("_id") or network.get("id"),
+                "ip_subnet":      network.get("ip_subnet") or network.get("networkconf"),
+                "num_clients":    api_count,
+                "up_bytes":       network.get("up_bytes", 0),
+                "down_bytes":     network.get("down_bytes", 0),
+                "up_bytes_rate":  network.get("up_bytes_rate"),
+                "down_bytes_rate": network.get("down_bytes_rate"),
+                "timestamp":      ts,
+            })
+
+        logger.info(
+            "Network stats: {} redes, clientes por rede: {}",
+            len(networks),
+            {k: v for k, v in clients_by_name.items() if v > 0} or clients_by_id,
+        )
+
+    # ------------------------------------------------------------------
+    # WAN Throughput History (/stat/report/hourly.gw)
+    # ------------------------------------------------------------------
+
+    def _collect_wan_throughput(self) -> None:
+        """
+        Coleta histórico de throughput WAN via /stat/report/hourly.gw.
+
+        Busca desde o início do mês atual para acumular dados precisos de
+        uso mensal. A deduplicação no DB garante que buckets repetidos sejam
+        ignorados. Também coleta o bucket mensal (/stat/report/monthly.gw)
+        para exibição rápida de totais mensais.
+        """
+        import time as _time
+
+        now_utc   = datetime.utcnow()
+        end_ms    = int(_time.time() * 1000)
+        # Início do mês atual em UTC (ms)
+        month_start = datetime(now_utc.year, now_utc.month, 1)
+        start_ms  = int(month_start.timestamp()) * 1000
+
+        def _parse_buckets(raw_list: List[Dict], interval: str) -> None:
+            records: List[Dict] = []
+            for b in (raw_list or []):
+                raw_ts = b.get("time") or b.get("timestamp")
+                if raw_ts is None:
+                    continue
+                try:
+                    ts_sec = int(raw_ts)
+                    if ts_sec > 1_000_000_000_000:
+                        ts_sec = ts_sec // 1000
+                    ts = datetime.utcfromtimestamp(ts_sec)
+                except (TypeError, ValueError):
+                    continue
+                records.append({
+                    "timestamp":  ts,
+                    "rx_bytes":   int(b.get("wan-rx_bytes") or b.get("rx_bytes") or 0),
+                    "tx_bytes":   int(b.get("wan-tx_bytes") or b.get("tx_bytes") or 0),
+                    "rx_dropped": int(b.get("wan-rx_dropped") or 0),
+                    "tx_dropped": int(b.get("wan-tx_dropped") or 0),
+                })
+            if records:
+                inserted = self._db.insert_wan_throughput(records, interval=interval)
+                logger.info("WAN throughput [{}]: {} buckets, {} novos", interval, len(records), inserted)
+
+        # Hourly: mês inteiro (deduplicação ignora os que já existem)
+        hourly = self._api.get_gateway_report("hourly", start_ts=start_ms, end_ts=end_ms)
+        if not hourly:
+            logger.debug("WAN throughput: /stat/report/hourly.gw sem dados")
+        else:
+            _parse_buckets(hourly, "hourly")
+
+        # Monthly: bucket único do mês corrente (para totais rápidos)
+        monthly = self._api.get_gateway_report("monthly", start_ts=start_ms, end_ts=end_ms)
+        _parse_buckets(monthly, "monthly")
+
+        # Daily: últimos 7 dias — resolução diária para gráficos de tendência
+        daily_start_ms = (end_ms - 7 * 86400 * 1000)
+        daily = self._api.get_gateway_report("daily", start_ts=daily_start_ms, end_ts=end_ms)
+        _parse_buckets(daily, "daily")
+
+    # ------------------------------------------------------------------
+    # Dashboard Stats (/stat/dashboard — hourly WAN quality metrics)
+    # ------------------------------------------------------------------
+
+    def _collect_dashboard_stats(self) -> None:
+        """
+        Coleta métricas de qualidade WAN em resolução horária via /stat/dashboard.
+
+        Endpoint retorna ~25 buckets com: wan-rx_bytes, wan-tx_bytes,
+        wan2-rx_bytes, wan2-tx_bytes, latency_avg/min/max, dropped_rate_avg,
+        retries_rate_avg. Deduplicado por timestamp no DB.
+        """
+        buckets = self._api.get_dashboard_stats()
+        if not buckets:
+            logger.debug("Dashboard stats: /stat/dashboard sem dados")
+            return
+
+        inserted = 0
+        for b in buckets:
+            raw_ts = b.get("time") or b.get("timestamp")
+            if raw_ts is None:
+                continue
+            try:
+                ts_sec = int(raw_ts)
+                if ts_sec > 1_000_000_000_000:
+                    ts_sec //= 1000
+                ts = datetime.utcfromtimestamp(ts_sec)
+            except (TypeError, ValueError):
+                continue
+
+            ok = self._db.insert_dashboard_stat({
+                "timestamp":     ts,
+                "wan_rx_bytes":  int(b.get("wan-rx_bytes") or 0),
+                "wan_tx_bytes":  int(b.get("wan-tx_bytes") or 0),
+                "wan2_rx_bytes": int(b.get("wan2-rx_bytes") or 0),
+                "wan2_tx_bytes": int(b.get("wan2-tx_bytes") or 0),
+                "latency_avg":   b.get("latency_avg"),
+                "latency_min":   b.get("latency_min"),
+                "latency_max":   b.get("latency_max"),
+                "dropped_rate":  b.get("dropped_rate_avg"),
+                "retries_rate":  b.get("retries_rate_avg"),
+            })
+            if ok:
+                inserted += 1
+
+        logger.info(
+            "Dashboard stats: {} buckets processados, {} novos inseridos",
+            len(buckets), inserted,
+        )
+
+    # ------------------------------------------------------------------
+    # Firewall Rules (/rest/firewallrule)
+    # ------------------------------------------------------------------
+
+    def _collect_firewall_rules(self) -> None:
+        """
+        Sincronização completa das regras de firewall.
+        Insere novas, atualiza existentes e remove regras deletadas do UniFi.
+        """
+        rules = self._api.get_firewall_rules()
+        if not rules:
+            logger.info("Firewall rules: endpoint /rest/firewallrule sem dados (vazio ou 404)")
+            return
+        upserted, deleted = self._db.sync_firewall_rules(rules)
+        enabled = sum(1 for r in rules if r.get("enabled", True))
+        logger.info(
+            "Firewall rules: {} regras ({} ativas){}", upserted, enabled,
+            f" — {deleted} removidas" if deleted else "",
+        )
+
+    # ------------------------------------------------------------------
+    # Port Forwards (/list/portforward)
+    # ------------------------------------------------------------------
+
+    def _collect_port_forwards(self) -> None:
+        """
+        Coleta regras de port forwarding configuradas.
+        """
+        rules = self._api.get_port_forwards()
+        if not rules:
+            logger.info("Port forwards: nenhuma regra encontrada (v1 + legado)")
+            return
+        for rule in rules:
+            self._db.upsert_port_forward(rule)
+        enabled = sum(1 for r in rules if r.get("enabled", True))
+        logger.info("Port forwards: {} regras ({} ativas)", len(rules), enabled)
+
+    # ------------------------------------------------------------------
+    # VPN status — remote user sessions + site-to-site tunnels
+    # ------------------------------------------------------------------
+
+    def _collect_vpn_status(self) -> None:
+        """
+        Coleta status de VPN de todas as fontes disponíveis, em ordem de prioridade:
+          1. /stat/remoteuservpn  — sessões de usuário remoto (OpenVPN/L2TP)
+          2. /stat/ipsecvpn       — túneis IPSec site-to-site (legacy v1, cookie auth)
+          3. system-log VPN       — eventos de conexão/desconexão de túneis (firmware 8.x+)
+          4. /stat/device         — campos VPN embarcados no gateway (fallback final)
+        """
+        ts = datetime.utcnow()
+        records: List[Dict] = []
+
+        # ── 1. Sessões de usuário remoto ──────────────────────────────
+        sessions = self._api.get_vpn_clients()
+        for s in sessions:
+            name = (
+                s.get("name") or s.get("username")
+                or s.get("real_ip") or "Remote User"
+            )
+            records.append({
+                "tunnel_name": name,
+                "status":      "running",
+                "remote_ip":   s.get("real_ip") or s.get("remote_ip"),
+                "uptime":      s.get("uptime") or s.get("connected_at"),
+            })
+        if sessions:
+            logger.debug("VPN: {} sessões de usuário remoto", len(sessions))
+
+        # ── 2. Túneis site-to-site — Integrations API (com uptime real) ──────
+        # Endpoint oficial Network API 10.3.58: GET /v1/sites/{siteId}/vpn/site-to-site-tunnels
+        # Retorna campos: name, status (CONNECTED/DISCONNECTED), uptimeSec, remoteIp, wanId
+        integ_tunnels = self._api.get_site_to_site_tunnels_integrations()
+        # Esta versão do endpoint retorna apenas configuração (sem status/uptimeSec).
+        # Só usar os dados se houver campos de status reais — caso contrário cair
+        # no fallback de syslog que é mais preciso para esta versão do firmware.
+        if integ_tunnels is not None and not any(
+            t.get("status") or t.get("uptimeSec") or t.get("remoteIp")
+            for t in integ_tunnels
+        ):
+            logger.debug(
+                "VPN: integrations API retornou apenas configuração (sem status) "
+                "— usando syslog heurística"
+            )
+            integ_tunnels = None
+        if integ_tunnels is not None:
+            for t in integ_tunnels:
+                raw_status = str(t.get("status") or "").upper()
+                running = raw_status in ("CONNECTED", "UP", "ACTIVE")
+                uptime_val = t.get("uptimeSec") or t.get("uptime")
+                try:
+                    uptime_sec: Optional[int] = int(uptime_val) if uptime_val is not None else None
+                except (TypeError, ValueError):
+                    uptime_sec = None
+                records.append({
+                    "tunnel_name": t.get("name") or t.get("id") or "VPN Tunnel",
+                    "status":      "running" if running else "down",
+                    "remote_ip":   t.get("remoteIp") or t.get("remote_ip"),
+                    "uptime":      uptime_sec,
+                    "source":      "integrations_api",
+                })
+            logger.info(
+                "VPN: {} túneis via Integrations API /vpn/site-to-site-tunnels",
+                len(integ_tunnels),
+            )
+
+        # ── 3. Túneis site-to-site — legado (/stat/ipsecvpn) ──────────────
+        # Só consulta se a Integrations API não retornou dados (firmware antigo)
+        got_legacy_s2s = False
+        if integ_tunnels is None:
+            s2s_list = self._api.get_site_to_site_vpn()
+            for t in s2s_list:
+                raw_status = str(t.get("status") or "").upper()
+                if raw_status in ("CONNECTED", "UP", "ACTIVE"):
+                    running = True
+                elif raw_status in ("DISCONNECTED", "DOWN", "INACTIVE"):
+                    running = False
+                else:
+                    running = bool(
+                        t.get("running") or t.get("is_up") or t.get("established")
+                    )
+                uptime_val = t.get("uptime") or t.get("uptimeSec")
+                try:
+                    uptime_sec = int(uptime_val) if uptime_val is not None else None
+                except (TypeError, ValueError):
+                    uptime_sec = None
+                tname = (
+                    t.get("name") or t.get("_id")
+                    or t.get("remoteHost") or t.get("remote_gateway") or "IPSec"
+                )
+                remote = (
+                    t.get("remoteHost") or t.get("remote_gateway")
+                    or t.get("peer_ip") or t.get("remote_host")
+                )
+                records.append({
+                    "tunnel_name": tname,
+                    "status":      "running" if running else "down",
+                    "remote_ip":   remote,
+                    "uptime":      uptime_sec,
+                    "source":      "ipsecvpn",
+                })
+            if s2s_list:
+                got_legacy_s2s = True
+                logger.info("VPN: {} túneis site-to-site via /stat/ipsecvpn", len(s2s_list))
+
+        # ── 4. System-log VPN + /stat/health (fallback final) ────────────────
+        # Usado apenas quando nem a Integrations API nem /stat/ipsecvpn retornaram dados.
+        # Formato dos eventos (Network 10.3.58 / firmware 5.0.16):
+        #   event: "VPN_SITE_TO_SITE_CONNECTED" | "VPN_SITE_TO_SITE_DISCONNECTED"
+        #   parameters.NETWORK.name  → nome do túnel (ex: "VIVO-DC")
+        #   parameters.REMOTE_IP.name → IP remoto
+        #   parameters.WAN_ID.name   → interface WAN usada
+        #
+        # O syslog só armazena eventos não-reconhecidos (status=NEW). Eventos
+        # de reconexão são purgados rapidamente → não refletem estado ATUAL.
+        # Por isso usamos o syslog apenas para descobrir nomes/IPs dos túneis
+        # e o /stat/health para confirmar o estado operacional corrente.
+        if integ_tunnels is None and not got_legacy_s2s:
+            import time as _time
+            vpn_events = self._api.get_vpn_syslog_events(page_size=200)
+
+            # Extrair metadados dos túneis (nome, IP remoto, WAN) do syslog
+            tunnel_meta: Dict[str, Dict] = {}
+            for ev in vpn_events:
+                params  = ev.get("parameters") or {}
+                network = params.get("NETWORK") or {}
+                tname   = network.get("name")
+                if not tname:
+                    continue
+                if tname not in tunnel_meta:
+                    tunnel_meta[tname] = {
+                        "remote_ip": (params.get("REMOTE_IP") or {}).get("name"),
+                        "wan":       (params.get("WAN_ID")    or {}).get("name"),
+                        "vpn_type":  network.get("vpn_type", "ipsec-vpn"),
+                    }
+
+            if tunnel_meta:
+                import time as _time
+                from datetime import datetime as _dt
+
+                def _parse_ts(ev: Dict) -> float:
+                    raw = ev.get("time") or ev.get("timestamp")
+                    if raw:
+                        try:
+                            ts = float(raw)
+                            return ts / 1000 if ts > 4_102_444_800 else ts
+                        except (ValueError, TypeError):
+                            pass
+                    raw = ev.get("datetime") or ev.get("date")
+                    if raw:
+                        try:
+                            return _dt.fromisoformat(
+                                str(raw).replace("Z", "+00:00")
+                            ).timestamp()
+                        except (ValueError, TypeError):
+                            pass
+                    return 0.0
+
+                # Agrupar eventos por túnel: timestamp + tipo do evento mais recente.
+                # É crítico rastrear o tipo porque:
+                #   - Eventos DISCONNECTED ficam no syslog (não auto-acknowledged)
+                #   - Eventos CONNECTED são purgados rapidamente pelo firmware
+                # Portanto o evento mais recente pode ser DISCONNECTED mesmo que o
+                # túnel já tenha reconectado. Mas se o mais recente FOR CONNECTED,
+                # é prova positiva de que está online.
+                tunnel_latest_ts:  Dict[str, float] = {}
+                tunnel_latest_ev:  Dict[str, str]   = {}
+                for ev in vpn_events:
+                    params  = ev.get("parameters") or {}
+                    network = params.get("NETWORK") or {}
+                    tname   = network.get("name")
+                    if not tname:
+                        continue
+                    ev_ts = _parse_ts(ev)
+                    if ev_ts > tunnel_latest_ts.get(tname, 0.0):
+                        tunnel_latest_ts[tname] = ev_ts
+                        tunnel_latest_ev[tname] = str(
+                            ev.get("event") or ev.get("key") or ""
+                        ).upper()
+
+                now_ts = _time.time()
+                online_count = 0
+                for tname, meta in tunnel_meta.items():
+                    latest_ts = tunnel_latest_ts.get(tname, 0.0)
+                    latest_ev = tunnel_latest_ev.get(tname, "")
+                    age_sec   = (now_ts - latest_ts) if latest_ts else 0.0
+                    age_hours = age_sec / 3600
+
+                    # ATENÇÃO: "CONNECTED" é substring de "DISCONNECTED",
+                    # então is_disconnected deve ser avaliado primeiro.
+                    is_disconnected = "DISCONNECTED" in latest_ev
+                    is_connected    = not is_disconnected and "CONNECTED" in latest_ev
+
+                    if is_connected:
+                        # Prova positiva: evento CONNECTED ainda no syslog → online
+                        vpn_ok     = True
+                        uptime_est = int(age_sec) if age_sec > 0 else None
+                    elif is_disconnected:
+                        # Evento DISCONNECTED presente. Se muito recente (<30 min): assume
+                        # ainda offline (reconexão em andamento). Se mais antigo (>30 min):
+                        # firmware já teria registrado o CONNECTED se o túnel não tivesse
+                        # reconectado, então assume online. Threshold conservador era 2h,
+                        # reduzido para 30 min: IPSec retenta a cada poucos minutos,
+                        # então 30 min sem reconexão é falha real, não transiente.
+                        vpn_ok     = age_hours > 0.5
+                        uptime_est = int(age_sec) if vpn_ok and age_sec > 0 else None
+                    else:
+                        # Evento de tipo desconhecido: mesma heurística de tempo
+                        vpn_ok     = age_hours > 0.5
+                        uptime_est = int(age_sec) if vpn_ok and age_sec > 0 else None
+
+                    records.append({
+                        "tunnel_name": tname,
+                        "status":      "running" if vpn_ok else "down",
+                        "remote_ip":   meta["remote_ip"],
+                        "uptime":      uptime_est,
+                        "source":      "syslog_heuristic",
+                    })
+                    if vpn_ok:
+                        online_count += 1
+                    logger.info(
+                        "VPN: túnel '{}' — último evento '{}' {:.1f}h atrás → {} (uptime est. {}s)",
+                        tname,
+                        latest_ev or "?",
+                        age_hours,
+                        "online" if vpn_ok else "offline",
+                        uptime_est,
+                    )
+
+                logger.info(
+                    "VPN: {}/{} túneis online via syslog heurística",
+                    online_count, len(tunnel_meta),
+                )
+
+        # ── 4. Dados de VPN embarcados no device (gateway) ────────────
+        if not records:
+            devices = self._api.get_devices()
+            for dev in devices:
+                dev_name = dev.get("name") or dev.get("mac")
+                # Logar todas as chaves VPN/IPSec para diagnóstico
+                vpn_keys_found = [
+                    k for k in dev.keys()
+                    if "vpn" in k.lower() or "ipsec" in k.lower()
+                ]
+                if vpn_keys_found:
+                    logger.debug("VPN: device '{}' tem chaves: {}", dev_name, vpn_keys_found)
+                for vpn_key in (
+                    "vpn_link_table", "ipsec_link_table",
+                    "vpn_table",       "ipsec_table",
+                    "vpn_peer_table",  "ipsec_peer_table",
+                ):
+                    vpn_data = dev.get(vpn_key)
+                    if not isinstance(vpn_data, list) or not vpn_data:
+                        continue
+                    logger.info(
+                        "VPN: device '{}' → campo '{}' com {} entradas",
+                        dev_name, vpn_key, len(vpn_data),
+                    )
+                    for t in vpn_data:
+                        running = bool(
+                            t.get("running") or t.get("established")
+                            or t.get("connected") or t.get("is_up")
+                        )
+                        uptime_val2 = t.get("uptime")
+                        try:
+                            uptime_sec2: Optional[int] = (
+                                int(uptime_val2) if uptime_val2 is not None else None
+                            )
+                        except (TypeError, ValueError):
+                            uptime_sec2 = None
+                        records.append({
+                            "tunnel_name": (
+                                t.get("name") or t.get("peer_name")
+                                or t.get("remote_gateway") or "VPN Tunnel"
+                            ),
+                            "status":    "running" if running else "down",
+                            "remote_ip": t.get("remote_gateway") or t.get("peer_ip"),
+                            "uptime":    uptime_sec2,
+                            "source":    "device_stat",
+                        })
+                    break
+
+        if records:
+            running_count = sum(1 for r in records if r["status"] == "running")
+            self._db.insert_vpn_statuses(records, ts)
+            logger.info("VPN: {}/{} túneis/sessões online", running_count, len(records))
+        else:
+            logger.warning("VPN: nenhum dado encontrado em nenhuma fonte")
+
+    # ------------------------------------------------------------------
+    # Alert generation — roda ao final de cada ciclo
+    # ------------------------------------------------------------------
+
+    def _trigger_speedtest(self) -> None:
+        """Solicita ao UDM-Pro que execute um speedtest via API legada."""
+        try:
+            resp = self._api._request("POST", "/cmd/devmgr", json={"cmd": "speedtest"})
+            logger.info("Speedtest solicitado: {}", resp)
+        except Exception as exc:
+            logger.debug("Falha ao solicitar speedtest (não crítico): {}", exc)
+
+    def _schedule_speedtest_if_stale(self) -> None:
+        """Se o speedtest não foi executado nos últimos 7 dias, agenda um em 5 minutos."""
+        try:
+            last = self._db.get_latest_speedtest()
+            if not last or not last.get("timestamp"):
+                schedule.every(5).minutes.do(self._trigger_speedtest).tag("speedtest_once")
+                return
+            age_days = (datetime.utcnow() - last["timestamp"]).days
+            if age_days >= 7:
+                schedule.every(5).minutes.do(self._trigger_speedtest).tag("speedtest_once")
+                logger.info("Speedtest agendado para 5min (último há {} dias)", age_days)
+        except Exception as exc:
+            logger.debug("Erro ao verificar speedtest: {}", exc)
+
+    def _check_and_generate_alerts(self) -> None:
+        """Compara o estado atual com os dados do DB e gera/resolve alertas."""
+        try:
+            self._check_vpn_alerts()
+            self._check_wan_alerts()
+            self._check_security_alerts()
+            self._check_collector_health()
+        except Exception as exc:
+            logger.debug("Alert check error (non-critical): {}", exc)
+
+    def _check_vpn_alerts(self) -> None:
+        vpn_df = self._db.get_vpn_status()
+        if vpn_df.empty:
+            return
+        for _, row in vpn_df.iterrows():
+            name       = row.get("tunnel_name") or "VPN"
+            is_running = str(row.get("status", "")).lower() == "running"
+            key        = f"vpn:{name}"
+            if not is_running:
+                self._db.upsert_alert(
+                    source_key = key,
+                    severity   = "critical",
+                    category   = "vpn",
+                    title      = f"VPN {name} — Desconectada",
+                    message    = (
+                        f"Túnel IPSec '{name}' está offline. "
+                        f"IP remoto: {row.get('remote_ip') or '?'}. "
+                        f"Verifique conectividade do link de saída."
+                    ),
+                )
+            else:
+                self._db.resolve_alert(key)
+
+    def _check_wan_alerts(self) -> None:
+        wan_df = self._db.get_latest_wan_status()
+        if wan_df.empty:
+            return
+        baselines = self._db.get_wan_latency_baseline()
+        for _, row in wan_df.iterrows():
+            iface   = row.get("interface") or "WAN"
+            is_ok   = str(row.get("status", "")).lower() == "ok"
+            key     = f"wan:{iface}"
+            lat_key = f"wan:latency:{iface}"
+            if not is_ok:
+                self._db.upsert_alert(
+                    source_key = key,
+                    severity   = "critical",
+                    category   = "wan",
+                    title      = f"Link {iface} — Offline",
+                    message    = (
+                        f"Interface {iface} está sem conectividade. "
+                        f"IP: {row.get('wan_ip') or 'desconhecido'}."
+                    ),
+                )
+                self._db.resolve_alert(lat_key)
+            else:
+                self._db.resolve_alert(key)
+                # Detectar degradação de latência em relação ao baseline histórico
+                current_lat  = row.get("latency_ms")
+                baseline_lat = baselines.get(iface)
+                if current_lat and baseline_lat and baseline_lat > 0:
+                    ratio = current_lat / baseline_lat
+                    if ratio >= 3.0:
+                        self._db.upsert_alert(
+                            source_key = lat_key,
+                            severity   = "critical",
+                            category   = "wan",
+                            title      = f"Latência {iface} crítica — {int(current_lat)}ms ({ratio:.1f}× baseline)",
+                            message    = (
+                                f"Latência {int(current_lat)}ms está {ratio:.1f}× acima do "
+                                f"baseline histórico ({baseline_lat:.0f}ms). Possível degradação de link."
+                            ),
+                        )
+                    elif ratio >= 1.5:
+                        self._db.upsert_alert(
+                            source_key = lat_key,
+                            severity   = "warning",
+                            category   = "wan",
+                            title      = f"Latência {iface} elevada — {int(current_lat)}ms ({ratio:.1f}× baseline)",
+                            message    = (
+                                f"Latência {int(current_lat)}ms está {ratio:.1f}× acima do "
+                                f"baseline ({baseline_lat:.0f}ms). Monitorar estabilidade do link."
+                            ),
+                        )
+                    else:
+                        self._db.resolve_alert(lat_key)
+                else:
+                    self._db.resolve_alert(lat_key)
+
+    def _check_collector_health(self) -> None:
+        """Alerta se o collector estiver travado ou atrasado."""
+        state = self._db.upsert_state  # just verifying db is reachable
+        last_ts_str = None
+        try:
+            from sqlalchemy.orm import Session as _Sess
+            with self._db._session() as sess:
+                from src.models import CollectionState as _CS
+                row = sess.query(_CS).filter(_CS.key == "last_collection_ts").first()
+                if row:
+                    last_ts_str = row.value
+        except Exception:
+            return
+        if not last_ts_str:
+            return
+        try:
+            last_dt  = datetime.fromisoformat(last_ts_str)
+            age_min  = (datetime.utcnow() - last_dt).total_seconds() / 60
+        except Exception:
+            return
+        # Alerta apenas se atrasado ANTES desta atualização de timestamp
+        # (last_collection_ts é gravado no FINAL do ciclo, portanto se passamos por aqui
+        #  o ciclo atual está completo — só alertamos se o CICLO ANTERIOR era velho)
+        if age_min > 10:
+            self._db.upsert_alert(
+                source_key = "system:collector",
+                severity   = "critical",
+                category   = "system",
+                title      = f"Collector parado — última coleta há {int(age_min)}min",
+                message    = (
+                    f"Nenhum ciclo de coleta completado nos últimos {int(age_min)} minutos. "
+                    "Verifique o serviço unifi-collector."
+                ),
+            )
+        elif age_min > 5:
+            self._db.upsert_alert(
+                source_key = "system:collector",
+                severity   = "warning",
+                category   = "system",
+                title      = f"Collector com atraso — última coleta há {int(age_min)}min",
+                message    = (
+                    f"Ciclo de coleta atrasado ({int(age_min)}min). "
+                    "Pode indicar lentidão ou erro transitório."
+                ),
+            )
+        else:
+            self._db.resolve_alert("system:collector")
+
+    def _check_security_alerts(self) -> None:
+        sus_df = self._db.get_suspicious_clients()
+        if sus_df.empty:
+            self._db.resolve_alert("security:suspicious_burst")
+            return
+        count = len(sus_df)
+        names = ", ".join(
+            str(r.get("name") or r.get("mac") or "?")
+            for _, r in sus_df.head(3).iterrows()
+        )
+        self._db.upsert_alert(
+            source_key = "security:suspicious_burst",
+            severity   = "warning",
+            category   = "security",
+            title      = f"{count} dispositivo(s) suspeito(s) detectado(s)",
+            message    = (
+                f"Motor de auditoria detectou burst de bloqueios: {names}"
+                + (" e outros." if count > 3 else ".")
+            ),
+        )
