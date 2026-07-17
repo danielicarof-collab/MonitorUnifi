@@ -1985,12 +1985,48 @@ class DataCollector:
         if wan_df.empty:
             return
         baselines = self._db.get_wan_latency_baseline()
+        now = datetime.utcnow()
         for _, row in wan_df.iterrows():
-            iface   = row.get("interface") or "WAN"
-            is_ok   = str(row.get("status", "")).lower() == "ok"
-            key     = f"wan:{iface}"
-            lat_key = f"wan:latency:{iface}"
+            iface      = row.get("interface") or "WAN"
+            key        = f"wan:{iface}"
+            lat_key    = f"wan:latency:{iface}"
+            stale_key  = f"wan:stale:{iface}"
             wan_entity = f"wan_iface:{iface}"
+
+            # ── Watchdog de frescor por interface ──────────────────────────
+            # O heartbeat geral do collector (_check_collector_health) só detecta o
+            # ciclo INTEIRO travar. Ele não pega o caso de UMA interface específica
+            # parar de ser atualizada silenciosamente (ex: a health API para de
+            # devolver o subsistema daquela interface, mas o resto do ciclo segue
+            # normal). Sem isso, um status "ok" antigo seria tratado como atual pra
+            # sempre. Limiar: 5min = ~5 ciclos de coleta (POLL_INTERVAL_SECONDS=60s).
+            ts = row.get("timestamp")
+            age_min = None
+            if ts is not None:
+                try:
+                    ts_dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts
+                    age_min = (now - ts_dt).total_seconds() / 60
+                except Exception:
+                    age_min = None
+            if age_min is not None and age_min > 5:
+                self._db.upsert_alert(
+                    source_key   = stale_key,
+                    severity     = "critical",
+                    category     = "wan",
+                    title        = f"Dados de {iface} desatualizados há {int(age_min)}min",
+                    message      = (
+                        f"A interface {iface} não recebe atualização de status há "
+                        f"{int(age_min)}min, mesmo com o collector rodando. O último status "
+                        "conhecido pode não refletir o estado real do link — verifique a "
+                        "resposta da health API para esta interface."
+                    ),
+                    entity       = wan_entity,
+                    entity_label = iface,
+                )
+                continue  # não confiar em status/latência desatualizados abaixo
+            self._db.resolve_alert(stale_key)
+
+            is_ok = str(row.get("status", "")).lower() == "ok"
             if not is_ok:
                 self._db.upsert_alert(
                     source_key   = key,
