@@ -14,7 +14,8 @@ from ui.components.theme import (
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes, fmt_bytes_rate, fmt_uptime,
     plotly_dark_layout, metric_card, section_header,
-    format_datetime, format_number, latency_color, freshness_badge,
+    format_datetime, format_number, latency_color, freshness_badge, esc,
+    wan_card,
 )
 
 # ── Palette (matches NOC) ─────────────────────────────────────────────────────
@@ -146,52 +147,21 @@ def _render_wan(wan_df: pd.DataFrame) -> None:
         iface    = row.get("interface","WAN")
         ip_s     = row.get("wan_ip") or "—"
 
-        color = _C["green2"] if is_ok else _C["red2"]
-        bg    = "rgba(46,160,67,0.05)" if is_ok else "rgba(218,54,51,0.05)"
-        rgb   = "46,160,67" if is_ok else "218,54,51"
-        badge = "● ONLINE" if is_ok else "✕ OFFLINE"
-
         with col:
-            st.markdown(f"""
-<div style="background:linear-gradient(160deg,{_C['surface']} 0%,{bg} 100%);
-     border:1px solid {_C['border']}; border-top:2px solid {color};
-     border-radius:4px; padding:16px 18px; margin:0 4px;">
-  <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:12px;">
-    <div>
-      <div style="color:{_C['text']}; font-size:15px; font-weight:700;
-           font-family:'JetBrains Mono',monospace;">{iface}{fresh}</div>
-      <div style="color:{color}; font-size:9px; font-weight:700; text-transform:uppercase;
-           letter-spacing:0.14em; margin-top:2px;">{badge}</div>
-    </div>
-    <div style="color:{_C['blue2']}; font-size:14px; font-weight:600; text-align:right;
-         font-family:'JetBrains Mono',monospace;">{ip_s}</div>
-  </div>
-  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px;">
-    <div style="background:{_C['bg']}; border:1px solid {_C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{_C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
-           margin-bottom:2px; font-family:monospace;">LATENCY</div>
-      <div style="color:{lc}; font-size:15px; font-weight:700;
-           font-family:'JetBrains Mono',monospace;">{lat_str}</div>
-    </div>
-    <div style="background:{_C['bg']}; border:1px solid {_C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{_C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
-           margin-bottom:2px; font-family:monospace;">RX ↓</div>
-      <div style="color:{_C['blue2']}; font-size:13px; font-weight:700;
-           font-family:'JetBrains Mono',monospace;">{rx_s}</div>
-    </div>
-    <div style="background:{_C['bg']}; border:1px solid {_C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{_C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
-           margin-bottom:2px; font-family:monospace;">TX ↑</div>
-      <div style="color:{_C['green2']}; font-size:13px; font-weight:700;
-           font-family:'JetBrains Mono',monospace;">{tx_s}</div>
-    </div>
-  </div>
-  <div style="border-top:1px solid {_C['border']}; margin-top:10px; padding-top:8px;">
-    <span style="color:{_C['text3']}; font-size:9px; font-family:monospace;">UPTIME </span>
-    <span style="color:{_C['text2']}; font-size:9px; font-family:monospace;">{upt_s}</span>
-  </div>
-</div>
-""", unsafe_allow_html=True)
+            st.markdown(
+                wan_card(
+                    interface   = iface,
+                    ip          = ip_s,
+                    status      = is_ok,
+                    latency     = lat_str,
+                    uptime      = upt_s,
+                    rx          = rx_s,
+                    tx          = tx_s,
+                    lat_color   = lc,
+                    fresh_badge = fresh,
+                ),
+                unsafe_allow_html=True,
+            )
 
 
 # ── System bar ────────────────────────────────────────────────────────────────
@@ -237,11 +207,12 @@ def _render_system_bar(db: DatabaseManager) -> None:
             is_up   = str(row.get("status","")).lower() == "running"
             source  = row.get("source") or ""
             is_est  = source == "syslog_heuristic"
-            name    = row.get("tunnel_name") or "—"
-            rip     = row.get("remote_ip") or "—"
+            name_raw = row.get("tunnel_name") or "—"
+            name    = esc(name_raw)
+            rip     = esc(row.get("remote_ip") or "—")
             upt_s   = ("~" if is_est else "") + fmt_uptime(row.get("uptime"))
             ts      = row.get("timestamp")
-            stats   = vpn_uptime.get(name, {})
+            stats   = vpn_uptime.get(name_raw, {})
             uptime_pct  = stats.get("uptime_pct")
             down_events = stats.get("down_events", 0)
             bc = _C["green2"] if is_up else _C["red2"]
@@ -342,7 +313,7 @@ def _render_device_donut(type_df: pd.DataFrame) -> None:
         "margin":     {"t": 40, "b": 10, "l": 10, "r": 100},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ── Top bandwidth ─────────────────────────────────────────────────────────────
@@ -380,7 +351,7 @@ def _render_top_bandwidth(bw_df: pd.DataFrame) -> None:
         "margin":  {"t": 40, "b": 30, "l": 20, "r": 20},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ── WAN throughput trend ──────────────────────────────────────────────────────
@@ -417,7 +388,7 @@ def _render_wan_trend(df: pd.DataFrame) -> None:
         "margin": {"t": 40, "b": 30, "l": 40, "r": 20},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ── WAN uptime gauge ──────────────────────────────────────────────────────────
@@ -462,7 +433,7 @@ def _render_uptime_gauge(db: DatabaseManager) -> None:
             margin=dict(t=40, b=0, l=20, r=20),
             font=dict(color="#cdd9e5"),
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with col_d:
         def _stat(label, value, color):

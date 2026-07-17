@@ -3,6 +3,7 @@ Sistema de design — injeção de CSS, componentes HTML e utilitários de forma
 """
 from __future__ import annotations
 
+import html
 import math
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -32,7 +33,7 @@ import streamlit as st
 _CSS = """
 <style>
 /* ── Fontes e reset base ── */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
 html, body, [class*="css"] {
     font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
@@ -166,6 +167,18 @@ def inject_css() -> None:
     st.markdown(_CSS, unsafe_allow_html=True)
 
 
+def esc(value) -> str:
+    """
+    Escapa strings vindas da rede (hostname DHCP, SSID, vendor, domínio DPI...)
+    antes de injetar em HTML cru. Esses valores são controlados por dispositivos
+    de terceiros — sem isso, um hostname como `"><script>` ou até uma aspas solta
+    quebra o card inteiro na tela (e pode executar JS no navegador do analista).
+    """
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=True)
+
+
 # ------------------------------------------------------------------
 # Componentes HTML
 # ------------------------------------------------------------------
@@ -178,6 +191,9 @@ def metric_card(
     color: str = "#3b82f6",
     trend: str = "",
 ) -> str:
+    # Escapa na fronteira do componente — protege qualquer chamador que esqueça
+    # de escapar valores vindos de dados de rede (nome de dispositivo, SSID etc.)
+    title, value, subtitle, icon, trend = esc(title), esc(value), esc(subtitle), esc(icon), esc(trend)
     trend_html = f'<span style="color:{color}; font-size:11px; font-weight:600; margin-left:6px;">{trend}</span>' if trend else ""
     return f"""
 <div style="background:linear-gradient(135deg,#161b22 0%,#1a2130 100%);
@@ -200,6 +216,27 @@ def metric_card(
 """
 
 
+def mini_stat(
+    label: str, value: str, color: str = "#e6edf3", size: int = 20,
+    border: bool = True, compact: bool = False,
+) -> str:
+    """
+    Tile pequeno "label + valor" — o padrão mais repetido nas páginas
+    (latência/RX/TX, CPU/memória/temperatura, download/upload...). Consolida
+    variações que tinham deriva de padding/radius/tamanho de fonte entre páginas.
+    `compact=True` para grids densos (ex: card de dispositivo numa lista longa).
+    """
+    label, value = esc(label), esc(value)
+    border_css = "border:1px solid #21262d; " if border else ""
+    radius   = 6 if compact else 8
+    padding  = "6px 8px" if compact else "10px"
+    lbl_size = 9 if compact else 10
+    return f"""<div style="background:#0d1117; {border_css}border-radius:{radius}px; padding:{padding}; text-align:center;">
+  <div style="color:#6b7280; font-size:{lbl_size}px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:{2 if compact else 4}px;">{label}</div>
+  <div style="color:{color}; font-size:{size}px; font-weight:700;">{value}</div>
+</div>"""
+
+
 def wan_card(
     interface: str,
     ip: str,
@@ -208,9 +245,12 @@ def wan_card(
     uptime: str,
     rx: str,
     tx: str,
+    lat_color: str = "#e6edf3",
+    fresh_badge: str = "",
 ) -> str:
+    interface, ip, uptime = esc(interface), esc(ip), esc(uptime)
     color  = "#3fb950" if status else "#ff7b72"
-    badge  = "● ONLINE" if status else "● OFFLINE"
+    badge  = "● ONLINE" if status else "✕ OFFLINE"
     bg     = "rgba(63,185,80,0.05)" if status else "rgba(255,123,114,0.05)"
     return f"""
 <div style="background:linear-gradient(135deg,#161b22 0%,{bg} 100%);
@@ -218,7 +258,7 @@ def wan_card(
      border-radius:12px; padding:18px 20px; margin:4px 0;
      box-shadow:0 2px 8px rgba(0,0,0,0.3);">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-    <div style="color:#e6edf3; font-size:16px; font-weight:700;">🌐 {interface}</div>
+    <div style="color:#e6edf3; font-size:16px; font-weight:700;">🌐 {interface}{fresh_badge}</div>
     <div style="background:rgba({('63,185,80' if status else '255,123,114')},0.15);
          color:{color}; border:1px solid {color};
          border-radius:20px; padding:3px 12px; font-size:11px; font-weight:700;
@@ -227,18 +267,9 @@ def wan_card(
   <div style="color:#58a6ff; font-size:18px; font-weight:700; margin-bottom:10px;
        font-family:monospace;">{ip}</div>
   <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
-    <div style="background:#0d1117; border-radius:8px; padding:8px 10px;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; margin-bottom:2px;">Latência</div>
-      <div style="color:#e6edf3; font-size:14px; font-weight:600;">{latency}</div>
-    </div>
-    <div style="background:#0d1117; border-radius:8px; padding:8px 10px;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; margin-bottom:2px;">⬇ Download</div>
-      <div style="color:#58a6ff; font-size:13px; font-weight:600;">{rx}</div>
-    </div>
-    <div style="background:#0d1117; border-radius:8px; padding:8px 10px;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; margin-bottom:2px;">⬆ Upload</div>
-      <div style="color:#3fb950; font-size:13px; font-weight:600;">{tx}</div>
-    </div>
+    {mini_stat("Latência", latency, lat_color, size=14)}
+    {mini_stat("⬇ Download", rx, "#58a6ff", size=13)}
+    {mini_stat("⬆ Upload", tx, "#3fb950", size=13)}
   </div>
   <div style="color:#4b5563; font-size:11px; margin-top:8px;">⏱ Uptime: {uptime}</div>
 </div>
@@ -246,6 +277,7 @@ def wan_card(
 
 
 def section_header(title: str, subtitle: str = "", icon: str = "") -> str:
+    title, subtitle, icon = esc(title), esc(subtitle), esc(icon)
     icon_html = f'<span style="margin-right:10px;">{icon}</span>' if icon else ""
     sub_html  = f'<div style="color:#6b7280; font-size:12px; margin-top:2px;">{subtitle}</div>' if subtitle else ""
     return f"""
@@ -268,6 +300,7 @@ def alert_card(
         "success":  ("#3fb950", "rgba(63,185,80,0.08)",   "🟢"),
     }
     color, bg, emoji = cfg.get(severity, cfg["warning"])
+    title, message = esc(title), esc(message)
     return f"""
 <div style="background:{bg}; border:1px solid {color};
      border-left:4px solid {color}; border-radius:10px;
@@ -279,6 +312,7 @@ def alert_card(
 
 
 def device_chip(label: str, color: str = "#3b82f6") -> str:
+    label = esc(label)
     return (
         f'<span style="background:rgba({_hex_to_rgb(color)},0.12); '
         f'color:{color}; border:1px solid {color}; '
@@ -326,6 +360,28 @@ def signal_bar(rssi: int | None) -> str:
         f'<span style="color:{color}; font-size:12px;" title="{rssi} dBm — {label}">'
         f'{filled}<span style="color:#2d333b;">{empty}</span>'
         f' <span style="font-size:11px; color:#6b7280;">{rssi} dBm</span></span>'
+    )
+
+
+def info_box(icon: str, title: str, description: str, color: str = "#58a6ff") -> str:
+    """Card curto com ícone+título+descrição e faixa colorida no topo — usado em listas de exportação/ação."""
+    icon, title, description = esc(icon), esc(title), esc(description)
+    return f"""
+<div style="background:linear-gradient(135deg,#161b22 0%,#1a2130 100%);
+     border:1px solid #21262d; border-top:3px solid {color};
+     border-radius:12px; padding:16px 18px; margin-bottom:8px;">
+  <div style="color:{color}; font-size:13px; font-weight:700; margin-bottom:4px;">{icon} {title}</div>
+  <div style="color:#6b7280; font-size:11px;">{description}</div>
+</div>
+"""
+
+
+def thin_bar(pct: int | float, color: str, bg: str = "#21262d", height: int = 4) -> str:
+    """Barrinha de progresso fina sem label — usada em listas de ranking (violadores, categorias...)."""
+    pct = max(0, min(100, pct))
+    return (
+        f'<div style="background:{bg}; border-radius:{height-1}px; height:{height}px; overflow:hidden;">'
+        f'<div style="width:{pct:.0f}%; background:{color}; height:100%; border-radius:{height-1}px;"></div></div>'
     )
 
 

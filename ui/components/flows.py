@@ -13,7 +13,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
-    fmt_bytes, format_datetime, format_number, metric_card, section_header,
+    fmt_bytes, format_datetime, format_number, metric_card, section_header, esc, thin_bar,
 )
 
 
@@ -48,7 +48,7 @@ def _ranking_bars(df: pd.DataFrame, label_col: str, value_col: str, color: str) 
         return
     max_val = df[value_col].max() or 1
     for _, row in df.iterrows():
-        label = str(row[label_col])
+        label = esc(row[label_col])
         value = row[value_col]
         pct   = max(4, int(100 * value / max_val))
         st.markdown(
@@ -58,9 +58,7 @@ def _ranking_bars(df: pd.DataFrame, label_col: str, value_col: str, color: str) 
     <span style="color:#c9d1d9; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:70%;">{label}</span>
     <span style="color:#8b949e; font-family:monospace;">{fmt_bytes(value)}</span>
   </div>
-  <div style="background:#0d1117; border-radius:6px; height:8px; overflow:hidden;">
-    <div style="background:{color}; width:{pct}%; height:100%; border-radius:6px;"></div>
-  </div>
+  {thin_bar(pct, color, bg="#0d1117", height=8)}
 </div>
 """,
             unsafe_allow_html=True,
@@ -138,4 +136,4 @@ def render(db: DatabaseManager) -> None:
         "service": "Serviço", "action": "Ação", "policy_name": "Regra",
         "bytes_total": "Bytes", "protocol": "Protocolo",
     })
-    st.dataframe(view, use_container_width=True, hide_index=True, height=420)
+    st.dataframe(view, width="stretch", hide_index=True, height=420)

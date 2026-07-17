@@ -21,10 +21,11 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from fpdf import FPDF
+from loguru import logger
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
-    alert_card, fmt_bytes, metric_card, plotly_dark_layout, section_header,
+    alert_card, fmt_bytes, metric_card, plotly_dark_layout, section_header, info_box,
 )
 
 
@@ -234,8 +235,8 @@ def generate_pdf(
             type_df_display.columns = ["Tipo de Dispositivo", "Quantidade"]
             type_df_display["Tipo de Dispositivo"] = type_df_display["Tipo de Dispositivo"].fillna("unknown")
             pdf.data_table(type_df_display, col_widths=[95, 95])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Falha ao gerar seção 'Distribuição por Tipo' do PDF: {}", exc)
 
     # -- WAN Uptime section --
     pdf.section_title("2. Disponibilidade WAN — Mês de Referência")
@@ -396,14 +397,11 @@ def render(db: DatabaseManager) -> None:
     col_a, col_b, col_c = st.columns(3)
 
     with col_a:
-        st.markdown("""
-<div style="background:linear-gradient(135deg,#161b22 0%,#1a2130 100%);
-     border:1px solid #21262d; border-top:3px solid #ff7b72;
-     border-radius:12px; padding:16px 18px; margin-bottom:8px;">
-  <div style="color:#ff7b72; font-size:13px; font-weight:700; margin-bottom:4px;">🚫 Histórico de Bloqueios</div>
-  <div style="color:#6b7280; font-size:11px;">Últimos 10.000 registros de bloqueio por regra de firewall/tráfego.</div>
-</div>
-""", unsafe_allow_html=True)
+        st.markdown(
+            info_box("🚫", "Histórico de Bloqueios",
+                     "Últimos 10.000 registros de bloqueio por regra de firewall/tráfego.", "#ff7b72"),
+            unsafe_allow_html=True,
+        )
         if st.button("Exportar Bloqueios (CSV)", key="csv_bloqueios"):
             df = db.get_recent_blocks(limit=10_000)
             if df.empty:
@@ -417,14 +415,11 @@ def render(db: DatabaseManager) -> None:
                 )
 
     with col_b:
-        st.markdown("""
-<div style="background:linear-gradient(135deg,#161b22 0%,#1a2130 100%);
-     border:1px solid #21262d; border-top:3px solid #ffa657;
-     border-radius:12px; padding:16px 18px; margin-bottom:8px;">
-  <div style="color:#ffa657; font-size:13px; font-weight:700; margin-bottom:4px;">⚠️ Eventos de Ameaça</div>
-  <div style="color:#6b7280; font-size:11px;">Alertas IPS/IDS do último ano com tipo, severidade e ação tomada.</div>
-</div>
-""", unsafe_allow_html=True)
+        st.markdown(
+            info_box("⚠️", "Eventos de Ameaça",
+                     "Alertas IPS/IDS do último ano com tipo, severidade e ação tomada.", "#ffa657"),
+            unsafe_allow_html=True,
+        )
         if st.button("Exportar Ameaças (CSV)", key="csv_ameacas"):
             df = db.get_top_threats(days=365, limit=10_000)
             if df.empty:
@@ -439,14 +434,11 @@ def render(db: DatabaseManager) -> None:
 
     with col_c:
         period_days = st.selectbox("Período infratores", [7, 14, 30, 90, 365], index=2, format_func=lambda x: f"Últimos {x} dias")
-        st.markdown("""
-<div style="background:linear-gradient(135deg,#161b22 0%,#1a2130 100%);
-     border:1px solid #21262d; border-top:3px solid #e3b341;
-     border-radius:12px; padding:16px 18px; margin-bottom:8px;">
-  <div style="color:#e3b341; font-size:13px; font-weight:700; margin-bottom:4px;">🏆 Ranking de Infratores</div>
-  <div style="color:#6b7280; font-size:11px;">Top 500 dispositivos com mais bloqueios no período selecionado.</div>
-</div>
-""", unsafe_allow_html=True)
+        st.markdown(
+            info_box("🏆", "Ranking de Infratores",
+                     "Top 500 dispositivos com mais bloqueios no período selecionado.", "#e3b341"),
+            unsafe_allow_html=True,
+        )
         if st.button("Exportar Infratores (CSV)", key="csv_infratores"):
             df = db.get_top_violators(days=period_days, limit=500)
             if df.empty:
@@ -523,7 +515,7 @@ def render(db: DatabaseManager) -> None:
                 "margin": {"t": 30, "b": 30, "l": 40, "r": 60},
             })
             fig.update_layout(**layout)
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         if st.button("Exportar Speedtest (CSV)", key="csv_speedtest"):
             st.download_button(
@@ -572,7 +564,7 @@ def render(db: DatabaseManager) -> None:
             "margin":  {"t": 30, "b": 30, "l": 40, "r": 20},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
         if st.button("Exportar Throughput WAN (CSV)", key="csv_wan"):
             st.download_button(
@@ -619,7 +611,7 @@ def render(db: DatabaseManager) -> None:
                     "margin":     {"t": 40, "b": 10, "l": 10, "r": 10},
                 })
                 fig_pie.update_layout(**pie_layout)
-                st.plotly_chart(fig_pie, use_container_width=True)
+                st.plotly_chart(fig_pie, width="stretch")
 
         with col_table:
             display_dpi = dpi_df.copy()
@@ -631,7 +623,7 @@ def render(db: DatabaseManager) -> None:
                     "application": "Aplicação",
                     "category":    "Categoria",
                 }),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 

@@ -11,7 +11,8 @@ from src.database_manager import DatabaseManager
 from ui.components.theme import (
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes_rate, fmt_uptime, signal_bar,
-    metric_card, plotly_dark_layout, section_header, format_datetime,
+    metric_card, plotly_dark_layout, section_header, format_datetime, esc,
+    mini_stat,
 )
 
 PAGE_SIZE = 25
@@ -44,11 +45,11 @@ def _device_card(row: pd.Series) -> str:
     dtype   = row.get("device_type") or "unknown"
     icon    = DEVICE_ICONS.get(dtype, "❓")
     color   = DEVICE_COLORS.get(dtype, "#484f58")
-    name    = row.get("name") or row.get("mac") or "Desconhecido"
+    name    = esc(row.get("name") or row.get("mac") or "Desconhecido")
     ip      = row.get("ip") or "—"
     is_wired= bool(row.get("is_wired"))
     band    = "Cabeado 🔌" if is_wired else (row.get("radio_band") or "Wi-Fi")
-    essid   = row.get("essid") or ""
+    essid   = esc(row.get("essid") or "")
     signal  = row.get("signal")
     sat     = row.get("satisfaction")
     rx      = fmt_bytes_rate(row.get("rx_bytes_rate"))
@@ -106,18 +107,9 @@ def _device_card(row: pd.Series) -> str:
     </div>
   </div>
   <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:10px;">
-    <div style="background:#0d1117; border-radius:6px; padding:6px 8px; text-align:center;">
-      <div style="color:#4b5563; font-size:9px; text-transform:uppercase;">Rede</div>
-      <div style="color:#8b949e; font-size:11px; font-weight:600; margin-top:1px;">{band}</div>
-    </div>
-    <div style="background:#0d1117; border-radius:6px; padding:6px 8px; text-align:center;">
-      <div style="color:#4b5563; font-size:9px; text-transform:uppercase;">⬇ Download</div>
-      <div style="color:#58a6ff; font-size:11px; font-weight:600; margin-top:1px;">{rx}</div>
-    </div>
-    <div style="background:#0d1117; border-radius:6px; padding:6px 8px; text-align:center;">
-      <div style="color:#4b5563; font-size:9px; text-transform:uppercase;">⬆ Upload</div>
-      <div style="color:#3fb950; font-size:11px; font-weight:600; margin-top:1px;">{tx}</div>
-    </div>
+    {mini_stat("Rede", band, "#8b949e", size=11, border=False, compact=True)}
+    {mini_stat("⬇ Download", rx, "#58a6ff", size=11, border=False, compact=True)}
+    {mini_stat("⬆ Upload", tx, "#3fb950", size=11, border=False, compact=True)}
   </div>
   <div style="color:#4b5563; font-size:10px; margin-top:6px;">⏱ {upt}</div>
 </div>
@@ -264,7 +256,7 @@ def _render_all_tab(all_df: pd.DataFrame) -> None:
 
     st.dataframe(
         page_df[["Tipo", "Nome", "mac", "IP", "Vendor", "OS / Família", "Bloqueios", "Suspeito", "Último Acesso"]].rename(columns={"mac": "MAC"}),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "Bloqueios": st.column_config.NumberColumn("Bloqueios", format="%d", width="small"),
@@ -316,7 +308,7 @@ def _render_classification_tab(type_df: pd.DataFrame, all_df: pd.DataFrame) -> N
             "margin": {"t": 50, "b": 10, "l": 10, "r": 10},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with col_info:
         # Tabela com barras de progresso como texto

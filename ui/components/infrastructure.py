@@ -11,7 +11,8 @@ import streamlit as st
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
     alert_card, fmt_bytes_rate, fmt_uptime, fmt_bytes,
-    metric_card, plotly_dark_layout, section_header, format_datetime,
+    metric_card, plotly_dark_layout, section_header, format_datetime, esc,
+    mini_stat,
 )
 
 
@@ -104,8 +105,8 @@ def _cpu_color(pct: float | None) -> str:
 
 
 def _ap_card(row: pd.Series) -> str:
-    name  = row.get("name") or row.get("mac") or "AP"
-    model = row.get("model") or "—"
+    name  = esc(row.get("name") or row.get("mac") or "AP")
+    model = esc(row.get("model") or "—")
     ip    = row.get("ip") or "—"
     sat   = row.get("satisfaction")
     sat_color = _satisfaction_color(sat)
@@ -188,8 +189,8 @@ def _render_hardware_health(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
         return
 
     for _, row in dev_df.iterrows():
-        name  = row.get("device_name") or row.get("device_mac")
-        model = row.get("device_model") or "—"
+        name  = esc(row.get("device_name") or row.get("device_mac"))
+        model = esc(row.get("device_model") or "—")
         mac   = row.get("device_mac", "")
         cpu   = row.get("cpu_pct")
         mem   = row.get("memory_pct")
@@ -234,26 +235,11 @@ def _render_hardware_health(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
     </div>
   </div>
   <div style="display:grid; grid-template-columns:repeat(5,1fr); gap:10px;">
-    <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:10px; text-align:center;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">CPU</div>
-      <div style="color:{cpu_c}; font-size:22px; font-weight:700;">{cpu_str}</div>
-    </div>
-    <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:10px; text-align:center;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">Memória</div>
-      <div style="color:{mem_c}; font-size:22px; font-weight:700;">{mem_str}</div>
-    </div>
-    <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:10px; text-align:center;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">Temp CPU</div>
-      <div style="color:{tc_c}; font-size:22px; font-weight:700;">{tcpu_str}</div>
-    </div>
-    <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:10px; text-align:center;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">Temp Board</div>
-      <div style="color:{tb_c}; font-size:22px; font-weight:700;">{tbrd_str}</div>
-    </div>
-    <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:10px; text-align:center;">
-      <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">Temp PHY</div>
-      <div style="color:{tp_c}; font-size:22px; font-weight:700;">{tphy_str}</div>
-    </div>
+    {mini_stat("CPU", cpu_str, cpu_c, size=22)}
+    {mini_stat("Memória", mem_str, mem_c, size=22)}
+    {mini_stat("Temp CPU", tcpu_str, tc_c, size=22)}
+    {mini_stat("Temp Board", tbrd_str, tb_c, size=22)}
+    {mini_stat("Temp PHY", tphy_str, tp_c, size=22)}
   </div>
   <div style="margin-top:10px; background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:8px 12px;">
     <span style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em;">Load avg (1/5/15 min):</span>
@@ -307,7 +293,7 @@ def _render_hardware_health(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
                     "legend": {"orientation": "h", "y": 1.05},
                 })
                 fig.update_layout(**layout)
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
 
 # ------------------------------------------------------------------
@@ -379,7 +365,7 @@ def _render_speedtest(db: DatabaseManager) -> None:
             "legend": {"orientation": "h", "y": 1.05},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
 
 # ------------------------------------------------------------------
@@ -444,7 +430,7 @@ def _render_port_stats(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
                 col_cfg["Erros TX"] = st.column_config.NumberColumn("Erros TX", format="%d")
             st.dataframe(
                 display[show_cols].rename(columns={"port_name": "Porta"}),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config=col_cfg or None,
             )
@@ -510,7 +496,7 @@ def _render_client_distribution(ap_df: pd.DataFrame) -> None:
         "legend":  {"orientation": "h", "y": 1.08},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ------------------------------------------------------------------
@@ -571,7 +557,7 @@ def _render_rogue_aps(rogue_df: pd.DataFrame) -> None:
             "channel":  "Canal",
             "security": "Segurança",
         }),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -633,7 +619,7 @@ def _render_firewall_rules(db: DatabaseManager) -> None:
                     "src_port":   "Porta Orig.",
                     "dst_port":   "Porta Dest.",
                 }).fillna("—"),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -680,7 +666,7 @@ def _render_port_forwards(db: DatabaseManager) -> None:
             "fwd_ip":   "IP Interno",
             "fwd_port": "Porta Interna",
         }).fillna("—"),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 

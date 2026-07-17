@@ -5,6 +5,7 @@ Auto-refresh a cada 30 segundos.
 """
 from __future__ import annotations
 
+import html
 import os
 import sys
 import time
@@ -19,6 +20,7 @@ from dotenv import load_dotenv
 load_dotenv(ROOT / ".env")
 
 import streamlit as st
+from loguru import logger
 
 from src.database_manager import DatabaseManager
 
@@ -60,7 +62,7 @@ _SEV = {
 
 _CSS = f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
 html, body, [class*="css"] {{
     font-family: 'Inter', system-ui, sans-serif !important;
@@ -93,6 +95,13 @@ def _get_db() -> DatabaseManager:
     return db
 
 
+def _esc(value) -> str:
+    """Escapa strings vindas da rede (SSID, hostname, nome de AP...) antes de injetar em HTML cru."""
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=True)
+
+
 def _age(dt: datetime | None) -> str:
     if dt is None:
         return "—"
@@ -105,6 +114,38 @@ def _age(dt: datetime | None) -> str:
         return f"{s//86400}d"
     except Exception:
         return "—"
+
+
+def _sparkline(values: list, color: str, width: int = 96, height: int = 26, fill: bool = True) -> str:
+    """
+    Sparkline em SVG puro embutido no HTML — sem lib de gráfico (Plotly seria
+    pesado demais pra um wall-display que recarrega a cada 30s). Mostra o
+    FORMATO da série recente, não valores exatos — resposta visual rápida pra
+    "isso é normal pra agora ou é um pico?" sem precisar clicar em nada.
+    """
+    vals = [v for v in values if v is not None]
+    if len(vals) < 2:
+        return ""
+    vmin, vmax = min(vals), max(vals)
+    rng = (vmax - vmin) or 1
+    pad = 2
+    step = (width - 2 * pad) / (len(vals) - 1)
+    pts = [
+        (pad + i * step, height - pad - ((v - vmin) / rng) * (height - 2 * pad))
+        for i, v in enumerate(vals)
+    ]
+    points_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    fill_html = ""
+    if fill:
+        area = f"{pad},{height-pad} " + points_str + f" {width-pad},{height-pad}"
+        fill_html = f'<polygon points="{area}" fill="{color}" opacity="0.12"/>'
+    last_x, last_y = pts[-1]
+    return f"""<svg width="{width}" height="{height}" style="display:block; overflow:visible;">
+{fill_html}
+<polyline points="{points_str}" fill="none" stroke="{color}" stroke-width="1.5"
+     stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="2" fill="{color}"/>
+</svg>"""
 
 
 def _fmt_uptime(s) -> str:
@@ -143,8 +184,8 @@ def _collector_status() -> tuple[str, str, str]:
             if age < 90:  return "ONLINE",   C["green2"],   f"{int(age)}s"
             if age < 300: return "DEGRADED",  C["amber2"],  f"{int(age//60)}m"
             return "OFFLINE", C["red2"], f"{int(age//60)}m"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Falha ao checar status do collector: {}", exc)
     return "UNKNOWN", C["text3"], "—"
 
 
@@ -159,9 +200,13 @@ def _global_status(db: DatabaseManager) -> tuple[str, str, str]:
                 return f"DEGRADED — {n_crit} CRITICAL", C["red2"], "rgba(218,54,51,0.04)"
             if n_warn > 0:
                 return f"WARNING — {n_warn} ACTIVE", C["amber2"], "rgba(210,153,34,0.04)"
-    except Exception:
-        pass
-    return "ALL SYSTEMS OPERATIONAL", C["green2"], "rgba(46,160,67,0.04)"
+        return "ALL SYSTEMS OPERATIONAL", C["green2"], "rgba(46,160,67,0.04)"
+    except Exception as exc:
+        logger.warning("Falha ao checar alertas ativos — status real desconhecido: {}", exc)
+        # NUNCA cair em "tudo operacional" quando a própria checagem falhou —
+        # isso esconderia do operador exatamente o momento em que o painel
+        # parou de conseguir confirmar que está tudo bem.
+        return "STATUS DESCONHECIDO — falha ao checar alertas", C["amber2"], "rgba(210,153,34,0.04)"
 
 
 # ── Header ───────────────────────────────────────────────────────────────────
@@ -246,8 +291,9 @@ def _wan(db: DatabaseManager) -> None:
         is_ok  = str(row.get("status","")).lower() == "ok"
         color  = C["green2"] if is_ok else C["red2"]
         bg     = f"rgba(46,160,67,0.05)" if is_ok else f"rgba(218,54,51,0.05)"
-        iface  = row.get("interface","WAN")
-        ip     = row.get("wan_ip") or "—"
+        iface_raw = row.get("interface","WAN")
+        iface  = _esc(iface_raw)
+        ip     = _esc(row.get("wan_ip") or "—")
         lat    = row.get("latency_ms")
         lat_v  = float(lat) if lat and lat == lat else None
         lat_str= f"{int(lat_v)}" if lat_v else "—"
@@ -270,6 +316,14 @@ def _wan(db: DatabaseManager) -> None:
 
         base_str = f"{int(baseline)}ms baseline" if baseline else ""
 
+        spark_vals = db.get_wan_latency_sparkline(iface_raw, points=30)
+        spark_svg  = _sparkline(spark_vals, lat_color if lat_color != C["text"] else C["blue2"])
+        spark_html = (
+            f'<div style="margin-bottom:10px;">{spark_svg}'
+            f'<div style="color:{C["text3"]}; font-size:8px; margin-top:-2px;">últimas {len(spark_vals)} leituras</div></div>'
+            if spark_svg else ""
+        )
+
         with col:
             st.markdown(f"""
 <div style="margin:0 6px 0 24px; background:linear-gradient(160deg,{C['surface']} 0%,{bg} 100%);
@@ -290,6 +344,8 @@ def _wan(db: DatabaseManager) -> None:
            font-family:'JetBrains Mono',monospace;">{ago} ago</div>
     </div>
   </div>
+
+  {spark_html}
 
   <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-bottom:10px;">
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
@@ -341,8 +397,8 @@ def _vpn(db: DatabaseManager) -> None:
         is_up  = str(row.get("status","")).lower() == "running"
         color  = C["green2"] if is_up else C["red2"]
         bg     = "rgba(46,160,67,0.05)" if is_up else "rgba(218,54,51,0.05)"
-        name   = row.get("tunnel_name") or "VPN"
-        rip    = row.get("remote_ip") or "—"
+        name   = _esc(row.get("tunnel_name") or "VPN")
+        rip    = _esc(row.get("remote_ip") or "—")
         source = row.get("source") or ""
         is_est = source == "syslog_heuristic"
         upt    = ("~" if is_est else "") + _fmt_uptime(row.get("uptime"))
@@ -409,16 +465,20 @@ def _kpi_strip(db: DatabaseManager) -> None:
 
     sus_color = C["red2"] if sus > 0 else C["text3"]
 
+    blocks_hourly = db.get_blocks_hourly(hours=12)
+
     items = [
-        ("ONLINE NOW",    str(online),  "devices · 5min window", C["blue2"],  None),
-        ("BLOCKS 24H",    str(blocks),  f"{trend_arrow} {cur_h}/h trend",      "#ff7b72", trend_color),
-        ("IPS EVENTS",    str(threats), "IDS detections",         C["amber2"], None),
-        ("SUSPICIOUS",    str(sus),     "audit engine",           sus_color,   None),
+        ("ONLINE NOW",    str(online),  "devices · 5min window", C["blue2"],  None,       None),
+        ("BLOCKS 24H",    str(blocks),  f"{trend_arrow} {cur_h}/h trend",      "#ff7b72", trend_color, blocks_hourly),
+        ("IPS EVENTS",    str(threats), "IDS detections",         C["amber2"], None,       None),
+        ("SUSPICIOUS",    str(sus),     "audit engine",           sus_color,   None,       None),
     ]
 
     cols = st.columns(len(items))
-    for col, (label, val, sub, color, sub_color) in zip(cols, items):
+    for col, (label, val, sub, color, sub_color, spark_vals) in zip(cols, items):
         sc = sub_color or C["text3"]
+        spark_svg = _sparkline(spark_vals, color, width=80, height=20) if spark_vals else ""
+        spark_html = f'<div style="display:flex; justify-content:center; margin:4px 0 2px;">{spark_svg}</div>' if spark_svg else ""
         with col:
             st.markdown(f"""
 <div style="margin:0 4px; background:{C['surface']}; border:1px solid {C['border']};
@@ -427,7 +487,8 @@ def _kpi_strip(db: DatabaseManager) -> None:
        letter-spacing:0.16em; font-family:'JetBrains Mono',monospace; margin-bottom:4px;">{label}</div>
   <div style="color:{color}; font-size:30px; font-weight:800; line-height:1;
        font-family:'JetBrains Mono',monospace;">{val}</div>
-  <div style="color:{sc}; font-size:9px; margin-top:4px;
+  {spark_html}
+  <div style="color:{sc}; font-size:9px; margin-top:2px;
        font-family:'JetBrains Mono',monospace;">{sub}</div>
 </div>
 """, unsafe_allow_html=True)
@@ -497,20 +558,70 @@ def _reliability(db: DatabaseManager) -> None:
 """, unsafe_allow_html=True)
 
 
+# ── Rogue AP signal comparison (triangulação) ──────────────────────────────────
+
+def _rogue_signal(db: DatabaseManager) -> None:
+    df = db.get_active_rogue_signal_comparison()
+    if df.empty:
+        return
+
+    _section("ROGUE AP — SIGNAL BY MANAGED AP", C["red"])
+
+    cards_html = ""
+    for bssid, group in df.groupby("bssid"):
+        group = group.sort_values("signal", ascending=False)
+        ssid  = _esc(group.iloc[0]["ssid"] or "(sem SSID)")
+        bssid_s = _esc(bssid)
+        bars  = ""
+        strongest_val = group.iloc[0]["signal"]
+        for _, row in group.iterrows():
+            sig      = row["signal"]
+            is_best  = sig == strongest_val
+            # dBm tipicamente -30 (muito forte) a -90 (muito fraco) — normaliza pra barra 0-100%
+            pct   = max(0, min(100, int((sig + 90) / (-30 + 90) * 100)))
+            color = C["red2"] if is_best else C["text2"]
+            bars += f"""
+    <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+      <div style="width:52px; color:{color}; font-size:10px; font-weight:700;
+           font-family:'JetBrains Mono',monospace;">{_esc(row['ap_name'])}</div>
+      <div style="flex:1; background:{C['bg']}; border-radius:2px; height:8px;">
+        <div style="width:{pct}%; height:8px; border-radius:2px; background:{color};"></div>
+      </div>
+      <div style="width:56px; text-align:right; color:{color}; font-size:11px; font-weight:700;
+           font-family:'JetBrains Mono',monospace;">{sig}dBm{' ★' if is_best else ''}</div>
+    </div>"""
+        cards_html += f"""
+<div style="margin:0 24px 8px; background:{C['surface']}; border:1px solid {C['red2']};
+     border-left:3px solid {C['red2']}; border-radius:4px; padding:12px 16px;">
+  <div style="color:{C['text']}; font-size:12px; font-weight:700; margin-bottom:2px;">
+    SSID "{ssid}" — <span style="color:{C['text3']}; font-family:'JetBrains Mono',monospace; font-weight:400;">{bssid_s}</span></div>
+  <div style="color:{C['text3']}; font-size:9px; margin-bottom:8px;">
+    Sinal mais forte indica AP mais próximo fisicamente do transmissor não autorizado.</div>
+  {bars}
+</div>"""
+
+    st.markdown(cards_html, unsafe_allow_html=True)
+
+
 # ── Alerts ────────────────────────────────────────────────────────────────────
 
 def _alerts(db: DatabaseManager) -> None:
-    alerts_df = db.get_active_alerts()
+    groups = db.get_active_alerts_grouped()
 
-    n_crit = len(alerts_df[alerts_df["severity"] == "critical"]) if not alerts_df.empty else 0
-    n_warn = len(alerts_df[alerts_df["severity"] == "warning"])  if not alerts_df.empty else 0
+    n_crit = sum(1 for g in groups if g["severity"] == "critical")
+    n_warn = sum(1 for g in groups if g["severity"] == "warning")
+    n_total_alerts = sum(g["count"] for g in groups)
 
     dot_color = C["red2"] if n_crit > 0 else (C["amber2"] if n_warn > 0 else C["green2"])
-    dot_label = f"{n_crit + n_warn} ACTIVE" if (n_crit + n_warn) > 0 else "CLEAR"
+    dot_label = f"{len(groups)} INCIDENT{'S' if len(groups) != 1 else ''}" if groups else "CLEAR"
     anim      = "animation:blink 1.4s infinite;" if n_crit > 0 else ""
 
     _section("ALERTS & INCIDENTS", dot_color)
 
+    correlated_note = (
+        f' <span style="color:{C["text3"]};">({n_total_alerts} alertas correlacionados)</span>'
+        if n_total_alerts > len(groups) else ""
+    )
     st.markdown(f"""
 <div style="margin:-4px 24px 8px; display:flex; align-items:center; gap:8px;">
   <div style="width:7px; height:7px; background:{dot_color}; border-radius:50%; {anim}"></div>
@@ -518,11 +629,12 @@ def _alerts(db: DatabaseManager) -> None:
        font-family:'JetBrains Mono',monospace;">{dot_label}</div>
   {f'<div style="background:rgba(218,54,51,0.12); color:{C["red2"]}; border:1px solid {C["red2"]}; border-radius:2px; padding:1px 8px; font-size:9px; font-weight:700; font-family:monospace;">{n_crit} CRITICAL</div>' if n_crit > 0 else ''}
   {f'<div style="background:rgba(210,153,34,0.12); color:{C["amber2"]}; border:1px solid {C["amber2"]}; border-radius:2px; padding:1px 8px; font-size:9px; font-weight:700; font-family:monospace;">{n_warn} WARNING</div>' if n_warn > 0 else ''}
+  <div style="font-size:10px;">{correlated_note}</div>
 </div>
 <style>@keyframes blink {{ 0%,100% {{ opacity:1; }} 50% {{ opacity:0.15; }} }}</style>
 """, unsafe_allow_html=True)
 
-    if alerts_df.empty:
+    if not groups:
         st.markdown(f"""
 <div style="margin:0 24px; background:rgba(46,160,67,0.05); border:1px solid {C['green']}; border-radius:4px; padding:18px 22px; text-align:center;">
   <div style="color:{C['green2']}; font-size:13px; font-weight:700; letter-spacing:0.06em;
@@ -532,14 +644,18 @@ def _alerts(db: DatabaseManager) -> None:
         return
 
     rows_html = ""
-    for _, row in alerts_df.iterrows():
-        sev   = row.get("severity") or "info"
+    for g in groups:
+        sev = g["severity"]
         color, bg, bg2 = _SEV.get(sev, _SEV["info"])
-        title = row.get("title") or "Alert"
-        msg   = row.get("message") or ""
-        cat   = (row.get("category") or "").upper()
-        age   = _age(row.get("created_at"))
-        rows_html += f"""
+        is_incident = g["count"] > 1
+
+        if not is_incident:
+            a = g["alerts"][0]
+            title = _esc(a.get("title") or "Alert")
+            msg   = _esc(a.get("message") or "")
+            cat   = _esc((a.get("category") or "").upper())
+            age   = _age(a.get("created_at"))
+            rows_html += f"""
 <div style="background:linear-gradient(135deg,{C['surface']},{bg});
      border:1px solid {color}; border-left:3px solid {color};
      border-radius:4px; padding:12px 16px; margin:0 24px 6px;">
@@ -558,6 +674,44 @@ def _alerts(db: DatabaseManager) -> None:
     <div style="color:{C['text3']}; font-size:9px; margin-left:14px; flex-shrink:0;
          font-family:'JetBrains Mono',monospace;">{age}</div>
   </div>
+</div>
+"""
+            continue
+
+        # ── Incidente correlacionado: N alertas na mesma entidade ──
+        entity_label = _esc(g.get("entity_label") or "?")
+        newest_age = _age(g["alerts"][0].get("created_at"))
+        sub_html = ""
+        for a in g["alerts"]:
+            a_color, _, _ = _SEV.get(a["severity"], _SEV["info"])
+            sub_html += f"""
+    <div style="display:flex; justify-content:space-between; align-items:flex-start;
+         padding:6px 0; border-top:1px solid {C['border']};">
+      <div style="flex:1;">
+        <span style="color:{a_color}; font-size:8px; font-weight:700; letter-spacing:0.1em;
+             font-family:'JetBrains Mono',monospace;">{a['severity'].upper()}</span>
+        <span style="color:{C['text']}; font-size:12px; font-weight:600; margin-left:6px;">{_esc(a.get('title') or '')}</span>
+        <div style="color:{C['text2']}; font-size:10px; margin-top:2px; padding-left:2px;">{_esc(a.get('message') or '')}</div>
+      </div>
+      <div style="color:{C['text3']}; font-size:9px; margin-left:10px; flex-shrink:0;
+           font-family:'JetBrains Mono',monospace;">{_age(a.get('created_at'))}</div>
+    </div>"""
+
+        rows_html += f"""
+<div style="background:linear-gradient(135deg,{C['surface']},{bg});
+     border:1px solid {color}; border-left:3px solid {color};
+     border-radius:4px; padding:12px 16px; margin:0 24px 8px;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
+    <div style="display:flex; align-items:center; gap:8px;">
+      <span style="background:{bg2}; color:{color}; border:1px solid {color};
+           border-radius:2px; padding:1px 7px; font-size:8px; font-weight:700;
+           letter-spacing:0.12em; font-family:'JetBrains Mono',monospace;">INCIDENTE</span>
+      <span style="color:{C['text']}; font-size:13px; font-weight:700;">{entity_label}</span>
+      <span style="color:{color}; font-size:10px; font-weight:700;">{g['count']} alertas correlacionados</span>
+    </div>
+    <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">{newest_age}</div>
+  </div>
+  {sub_html}
 </div>
 """
     st.markdown(rows_html, unsafe_allow_html=True)
@@ -612,6 +766,8 @@ def main() -> None:
     _reliability(db)
 
     st.markdown(f'<div style="height:10px;"></div>', unsafe_allow_html=True)
+
+    _rogue_signal(db)
 
     _alerts(db)
 

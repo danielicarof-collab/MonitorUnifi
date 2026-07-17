@@ -10,7 +10,7 @@ import streamlit as st
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
     metric_card, plotly_dark_layout, section_header, alert_card,
-    format_datetime, format_number,
+    format_datetime, format_number, esc, thin_bar,
 )
 
 _SEV_COLOR = {
@@ -168,7 +168,7 @@ def _render_blocked_services(db: DatabaseManager, days: int) -> None:
             "showlegend": False,
         })
         fig_pie.update_layout(**layout_pie)
-        st.plotly_chart(fig_pie, use_container_width=True)
+        st.plotly_chart(fig_pie, width="stretch")
 
     with col_dev:
         st.markdown(
@@ -200,7 +200,7 @@ def _render_blocked_services(db: DatabaseManager, days: int) -> None:
                 "margin": {"t": 10, "b": 10, "l": 10, "r": 60},
             })
             fig_dev.update_layout(**layout_dev)
-            st.plotly_chart(fig_dev, use_container_width=True)
+            st.plotly_chart(fig_dev, width="stretch")
 
     # ── Tabela detalhada por serviço ───────────────────────────────────
     with st.expander("📋 Detalhamento por serviço", expanded=False):
@@ -251,7 +251,7 @@ def _render_blocked_services(db: DatabaseManager, days: int) -> None:
             "category":    "Categoria",
             "devices":     "Dispositivos",
         })[["Aplicação", "Categoria", "Total", "Dispositivos"]]
-        st.dataframe(dpi_display, use_container_width=True, hide_index=True)
+        st.dataframe(dpi_display, width="stretch", hide_index=True)
 
 
 def render(db: DatabaseManager) -> None:
@@ -346,7 +346,7 @@ def render(db: DatabaseManager) -> None:
             "margin":  {"t": 30, "b": 30, "l": 40, "r": 20},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     st.divider()
 
@@ -360,9 +360,9 @@ def render(db: DatabaseManager) -> None:
         st.info("Nenhum bloqueio registrado no período.")
     else:
         for i, (_, row) in enumerate(viol_df.iterrows()):
-            mac   = row.get("mac") or "—"
-            name  = row.get("name") or mac
-            ip    = row.get("ip") or "—"
+            mac   = esc(row.get("mac") or "—")
+            name  = esc(row.get("name") or mac)
+            ip    = esc(row.get("ip") or "—")
             cnt   = int(row.get("total_blocks") or 0)
             last  = row.get("last_seen")
             last_str = format_datetime(last) if last else "—"
@@ -383,9 +383,7 @@ def render(db: DatabaseManager) -> None:
       <span style="color:#6b7280; font-size:11px;">📍 {ip}</span>
       <span style="color:#4b5563; font-size:11px;">⏱ {last_str}</span>
     </div>
-    <div style="background:#21262d; border-radius:3px; height:4px; overflow:hidden;">
-      <div style="width:{bar_pct}%; background:{rank_color}; height:100%; border-radius:3px;"></div>
-    </div>
+    {thin_bar(bar_pct, rank_color)}
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -423,7 +421,7 @@ def render(db: DatabaseManager) -> None:
                 else:
                     st.dataframe(
                         df_sub[["Data/Hora", "Dispositivo", "Destino", "Regra", "Categoria"]],
-                        use_container_width=True, hide_index=True,
+                        width="stretch", hide_index=True,
                     )
     else:
         st.info("Nenhum bloqueio registrado.")
@@ -455,7 +453,7 @@ def render(db: DatabaseManager) -> None:
             "margin": {"t": 20, "b": 20, "l": 140, "r": 80},
         })
         fig_cat.update_layout(**layout_cat)
-        st.plotly_chart(fig_cat, use_container_width=True)
+        st.plotly_chart(fig_cat, width="stretch")
     else:
         st.info("Sem dados de categoria no período.")
 
@@ -499,7 +497,7 @@ def render(db: DatabaseManager) -> None:
                 "margin": {"t": 20, "b": 30, "l": 20, "r": 20},
             })
             fig2.update_layout(**layout2)
-            st.plotly_chart(fig2, use_container_width=True)
+            st.plotly_chart(fig2, width="stretch")
 
         with col_detail:
             rows_html = ""
@@ -543,7 +541,7 @@ def render(db: DatabaseManager) -> None:
                 "description": "Descrição",
                 "action":      "Ação",
             }),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Nível":         st.column_config.TextColumn("", width="small"),
@@ -568,11 +566,11 @@ def render(db: DatabaseManager) -> None:
         )
     else:
         for _, row in sus_df.iterrows():
-            ip_s    = row.get("ip") or "IP desconhecido"
-            mac_s   = row.get("mac") or "—"
-            name_s  = row.get("name") or mac_s
+            ip_s    = esc(row.get("ip") or "IP desconhecido")
+            mac_s   = esc(row.get("mac") or "—")
+            name_s  = esc(row.get("name") or mac_s)
             blocks  = row.get("total_blocks") or 0
-            reason  = row.get("reason") or "—"
+            reason  = esc(row.get("reason") or "—")
             last_s  = str(row.get("last_seen") or "—")
 
             st.markdown(f"""
@@ -644,6 +642,6 @@ def render(db: DatabaseManager) -> None:
             display[["Tipo", "ssid", "bssid", "channel", "Sinal", "security", "1ª Detecção", "Última Vez"]].rename(columns={
                 "ssid": "SSID", "bssid": "BSSID", "channel": "Canal", "security": "Segurança",
             }),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )

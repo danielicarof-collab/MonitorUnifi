@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 load_dotenv(ROOT / ".env")
 
 import streamlit as st
+from loguru import logger
 
 from src.database_manager import DatabaseManager
 from ui.components import overview, violators, security, reports, devices, infrastructure, flows
@@ -82,8 +83,18 @@ def _sidebar(db: DatabaseManager) -> str:
                 """,
                 unsafe_allow_html=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Falha ao carregar status de dispositivos online: {}", exc)
+            st.markdown(
+                """
+                <div style="background:#161b22; border:1px solid #ff7b72; border-radius:10px;
+                     padding:10px 14px; margin:8px 0; text-align:center;">
+                  <span style="color:#ff7b72; font-size:12px; font-weight:600;">
+                    ⚠️ Erro ao consultar status</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
         st.divider()
 
@@ -107,7 +118,7 @@ def _sidebar(db: DatabaseManager) -> str:
         st.divider()
 
         # Refresh + info
-        if st.button("🔄  Atualizar Dados", use_container_width=True):
+        if st.button("🔄  Atualizar Dados", width="stretch"):
             st.cache_data.clear()
             st.rerun()
 

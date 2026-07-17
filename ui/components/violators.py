@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.database_manager import DatabaseManager
-from ui.components.theme import metric_card, plotly_dark_layout, section_header
+from ui.components.theme import metric_card, plotly_dark_layout, section_header, thin_bar
 
 _RULE_TYPE_LABELS = {
     "traffic_rule":  "🟠 Regra de Tráfego",
@@ -101,7 +101,7 @@ def render(db: DatabaseManager) -> None:
         "margin": {"l": 10, "r": 70, "t": 20, "b": 30},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     # ------------------------------------------------------------------
     # Tabela ranking detalhada
@@ -118,7 +118,7 @@ def render(db: DatabaseManager) -> None:
 
     st.dataframe(
         display_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "Bloqueios": st.column_config.ProgressColumn(
@@ -162,7 +162,7 @@ def render(db: DatabaseManager) -> None:
             layout2 = plotly_dark_layout()
             layout2.update({"showlegend": False, "height": 320, "margin": {"t": 20, "b": 10, "l": 10, "r": 10}})
             fig2.update_layout(**layout2)
-            st.plotly_chart(fig2, use_container_width=True)
+            st.plotly_chart(fig2, width="stretch")
 
         with col_cat:
             rows_html = ""
@@ -176,9 +176,7 @@ def render(db: DatabaseManager) -> None:
            overflow:hidden; text-overflow:ellipsis; max-width:160px;">{row['category'] or '(sem categoria)'}</span>
       <span style="color:#6b7280; font-size:11px; margin-left:8px; flex-shrink:0;">{row['count']} ({pct:.0f}%)</span>
     </div>
-    <div style="background:#21262d; border-radius:3px; height:4px; overflow:hidden;">
-      <div style="width:{int(pct)}%; background:#ff7b72; height:100%; border-radius:3px;"></div>
-    </div>
+    {thin_bar(pct, "#ff7b72")}
   </div>
 </div>
 """
@@ -220,6 +218,6 @@ def render(db: DatabaseManager) -> None:
             "category":    "Categoria",
             "destination": "Destino",
         }),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
