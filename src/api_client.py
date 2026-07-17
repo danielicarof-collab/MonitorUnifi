@@ -4,7 +4,7 @@ Native HTTP client para UniFi Network API (UDM-Pro / UDM / CloudKey).
 Suporta múltiplas versões do UniFi Network Application:
   - API v1            (/proxy/network/api/s/{site}/...)           — firmware legado
   - API v2            (/proxy/network/v2/api/site/{site}/...)     — firmware 8.4+
-  - Integrations v1   (/proxy/network/integrations/v1/sites/...) — UniFi OS 5.x+ / Network 10.x+
+  - Integrations v1   (/proxy/network/integration/v1/sites/...) — UniFi OS 5.x+ / Network 10.x+
   - System-Log        (/proxy/network/v2/api/site/{site}/system-log/all)
                                                                    — UniFi OS 3.x+ (firmware 8.x+)
 
@@ -12,7 +12,7 @@ Autenticação (em ordem de preferência):
   - API Key via header X-API-Key                                   (UniFi OS 5.x+ / Network 10.x+)
     → Gerada em: UniFi OS → Settings → API → Create API Key
     → Não requer login/logout, não está sujeita a rate-limit (429)
-    → Necessária para endpoints /proxy/network/integrations/v1/...
+    → Necessária para endpoints /proxy/network/integration/v1/...
   - Cookie TOKEN (JWT) + csrfToken extraído do payload do JWT      (UniFi OS 3.x+)
   - Cookie csrf_token separado                                      (UniFi OS ≤ 2.x)
 
@@ -602,7 +602,7 @@ class UniFiAPIClient:
         """
         Requisição via Integrations API v1 (UniFi OS 5.x+ / Network 10.x+).
 
-        Base: /proxy/network/integrations/v1/sites/{siteId}{endpoint}
+        Base: /proxy/network/integration/v1/sites/{siteId}{endpoint}
         Requer API Key (header X-API-Key). Funciona também com sessão de cookie,
         mas o uso primário é com api_key configurada.
 
@@ -1394,7 +1394,7 @@ class UniFiAPIClient:
         Obtém estatísticas detalhadas de um dispositivo UniFi.
 
         Prioridade:
-          1. Integrations API v1  → /proxy/network/integrations/v1/sites/{site}/devices/{id}/statistics/latest
+          1. Integrations API v1  → /proxy/network/integration/v1/sites/{site}/devices/{id}/statistics/latest
              Requer API Key. Retorna: uptimeSec, cpuUtilizationPct, memoryUtilizationPct,
              loadAverage1/5/15Min, interfaces.radios[].frequencyGHz/txRetriesPct
           2. Legacy v1            → /proxy/network/api/s/{site}/stat/device/{id}
@@ -1416,7 +1416,7 @@ class UniFiAPIClient:
         Obtém estatísticas para TODOS os dispositivos adotados.
 
         Prioridade:
-          1. Integrations API v1  → /proxy/network/integrations/v1/sites/{site}/devices
+          1. Integrations API v1  → /proxy/network/integration/v1/sites/{site}/devices
              Quando API Key configurada.
           2. Legacy v1            → /proxy/network/api/s/{site}/stat/device
              Fallback para firmware antigo ou autenticação por cookie.
@@ -1452,7 +1452,7 @@ class UniFiAPIClient:
         Obtém detalhes de uma rede específica.
 
         Prioridade:
-          1. Integrations API v1  → /proxy/network/integrations/v1/sites/{site}/networks/{id}
+          1. Integrations API v1  → /proxy/network/integration/v1/sites/{site}/networks/{id}
           2. Legacy v1            → /proxy/network/api/s/{site}/rest/networkconf/{id}
         """
         if self._use_api_key:
