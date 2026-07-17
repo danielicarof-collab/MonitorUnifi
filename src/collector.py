@@ -241,9 +241,16 @@ class DataCollector:
 
             dev_wan = device_wan.get(iface_label, {})
 
-            # Uptime do link: uptime_stats.<IFACE>.uptime → gw_uptime como fallback
-            iface_stats = uptime_stats.get(iface_label) or {}
-            wan_uptime  = iface_stats.get("uptime") or gw_uptime
+            # Uptime/downtime do link — usa a fonte por-interface (uptime_stats.<IFACE>).
+            # gw_uptime (uptime do GATEWAY, não do link) só serve de fallback de exibição
+            # para o WAN principal. NUNCA usar gw_uptime para decidir status do WAN2: o
+            # gateway continua "up" mesmo com o link secundário totalmente caído, e usar
+            # gw_uptime como proxy fazia WAN2 aparecer sempre "ok" mesmo desligado — bug
+            # crítico corrigido em 2026-07-17 (link Alares reportado online estando morto).
+            iface_stats    = uptime_stats.get(iface_label) or {}
+            iface_uptime   = iface_stats.get("uptime")
+            iface_downtime = iface_stats.get("downtime")
+            has_iface_data = iface_uptime is not None or iface_downtime is not None
 
             # Latência: monitors (uptime_stats) → www.latency → device
             latency = (
@@ -255,13 +262,28 @@ class DataCollector:
             )
 
             wan_ip = sub_data.get("wan_ip") or dev_wan.get("ip")
-            status = sub_data.get("status") or ("ok" if wan_uptime else "unknown")
-
             # Para WAN2: se não há subsistema próprio mas há dados em uptime_stats
             if iface_label == "WAN2" and not wan_ip:
                 wan_ip = dev_wan.get("ip") or dev_wan.get("wan_ip")
-            if not wan_ip and not wan_uptime:
-                continue  # sem dados para esta interface
+
+            if iface_label == "WAN":
+                # Subsistema "wan" da health API é a fonte primária e confiável de status.
+                wan_uptime = iface_uptime or gw_uptime
+                status = sub_data.get("status") or ("ok" if wan_uptime else "unknown")
+            else:
+                # WAN2 não tem subsistema próprio nesta versão de firmware — a única fonte
+                # confiável é uptime_stats.WAN2. Presença de "downtime" é prova positiva de
+                # link caído.
+                wan_uptime = iface_uptime
+                if iface_uptime:
+                    status = "ok"
+                elif iface_downtime is not None:
+                    status = "down"
+                else:
+                    status = sub_data.get("status") or "unknown"
+
+            if not wan_ip and not has_iface_data:
+                continue  # sem dados para esta interface (não configurada/adotada)
 
             logger.info(
                 "WAN {}: status={} uptime={}s latency={}ms ip={}",
@@ -1650,6 +1672,19 @@ class DataCollector:
         # e o /stat/health para confirmar o estado operacional corrente.
         if integ_tunnels is None and not got_legacy_s2s:
             import time as _time
+
+            # Status real do WAN (coletado neste mesmo ciclo, antes da VPN) — usado
+            # abaixo para confirmar o estado operacional corrente do túnel, como já
+            # dizia o comentário acima. Sem isso, a heurística de idade do syslog
+            # assumia "reconectado" só por ter passado tempo desde o DISCONNECTED,
+            # mesmo com o link físico (ex: WAN2/Alares) comprovadamente caído —
+            # bug crítico corrigido em 2026-07-17.
+            _WAN_ID_TO_IFACE = {"WAN1": "WAN", "WAN": "WAN", "WAN2": "WAN2"}
+            wan_status_df = self._db.get_latest_wan_status()
+            wan_status_map: Dict[str, str] = {}
+            if not wan_status_df.empty:
+                for _, wrow in wan_status_df.iterrows():
+                    wan_status_map[wrow["interface"]] = str(wrow.get("status", "")).lower()
             vpn_events = self._api.get_vpn_syslog_events(page_size=200)
 
             # Extrair metadados dos túneis (nome, IP remoto, WAN) do syslog
@@ -1741,6 +1776,20 @@ class DataCollector:
                         # Evento de tipo desconhecido: mesma heurística de tempo
                         vpn_ok     = age_hours > 0.5
                         uptime_est = int(age_sec) if vpn_ok and age_sec > 0 else None
+
+                    # ── Confirmação via /stat/health (estado operacional corrente) ──
+                    # Se o WAN usado por este túnel está confirmadamente caído, o túnel
+                    # não pode estar rodando — não importa a idade do evento de syslog.
+                    wan_iface = _WAN_ID_TO_IFACE.get((meta.get("wan") or "").upper())
+                    if wan_iface and wan_status_map.get(wan_iface) == "down":
+                        if vpn_ok:
+                            logger.info(
+                                "VPN: túnel '{}' — heurística de syslog indicava online, "
+                                "mas WAN {} está confirmadamente down → forçando offline",
+                                tname, wan_iface,
+                            )
+                        vpn_ok     = False
+                        uptime_est = None
 
                     records.append({
                         "tunnel_name": tname,
