@@ -83,30 +83,28 @@ class AuditEngine:
         apps bloqueados ou comportamento anômalo.
         """
         df = self._db.get_top_violators_24h(min_blocks=self._SUSTAINED_THRESHOLD)
+        prefix = "security:sustained_violators:"
         if df.empty:
-            self._db.resolve_alert("security:sustained_violators")
+            self._db.resolve_stale_alerts_by_prefix(prefix, set())
             return
 
         names_map = self._db.get_all_clients_map()
-        top = df.head(5)
-        parts = []
-        for _, row in top.iterrows():
+        active_keys = set()
+        for _, row in df.iterrows():
             mac  = row["client_mac"]
             name = names_map.get(mac) or mac
-            parts.append(f"{name} ({int(row['blocks'])})")
-
-        title = f"{len(df)} dispositivo(s) com alto volume de bloqueios (24h)"
-        msg   = "Bloqueios sustentados detectados: " + ", ".join(parts)
-        if len(df) > 5:
-            msg += f" e mais {len(df) - 5}."
-
-        self._db.upsert_alert(
-            source_key = "security:sustained_violators",
-            severity   = "warning",
-            category   = "security",
-            title      = title,
-            message    = msg,
-        )
+            key  = f"{prefix}{mac}"
+            active_keys.add(key)
+            self._db.upsert_alert(
+                source_key   = key,
+                severity     = "warning",
+                category     = "security",
+                title        = f"Alto volume de bloqueios (24h) — {name}",
+                message      = f"{int(row['blocks'])} bloqueios sustentados nas últimas 24h.",
+                entity       = mac,
+                entity_label = name,
+            )
+        self._db.resolve_stale_alerts_by_prefix(prefix, active_keys)
         logger.info("Sustained violators alert: {} devices above {}b/24h", len(df), self._SUSTAINED_THRESHOLD)
 
     # ------------------------------------------------------------------
@@ -468,20 +466,26 @@ class AuditEngine:
         try:
             with self._db._engine.connect() as conn:
                 rows = conn.execute(query).fetchall()
-            if not rows:
-                self._db.resolve_alert("infra:hardware_overload")
-                return
-            parts = []
+            prefix = "infra:hardware_overload:"
+            active_keys = set()
             for device_mac, device_name, cpu, mem, load in rows:
                 name = device_name or device_mac
-                parts.append(f"{name} CPU={cpu:.0f}% Mem={mem:.0f}%")
-            self._db.upsert_alert(
-                source_key = "infra:hardware_overload",
-                severity   = "warning",
-                category   = "infrastructure",
-                title      = f"Sobrecarga de hardware: {len(rows)} dispositivo(s)",
-                message    = "Limites críticos ultrapassados: " + "; ".join(parts),
-            )
+                key  = f"{prefix}{device_mac}"
+                active_keys.add(key)
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "warning",
+                    category     = "infrastructure",
+                    title        = f"Sobrecarga de hardware — {name}",
+                    message      = (
+                        f"CPU={cpu:.0f}% Mem={mem:.0f}%"
+                        + (f" Load15={load:.2f}" if load is not None else "")
+                        + ". Limites críticos ultrapassados."
+                    ),
+                    entity       = device_mac,
+                    entity_label = name,
+                )
+            self._db.resolve_stale_alerts_by_prefix(prefix, active_keys)
         except Exception as e:
             logger.debug("Hardware anomaly detection error: {}", e)
 
@@ -504,27 +508,27 @@ class AuditEngine:
         try:
             with self._db._engine.connect() as conn:
                 rows = conn.execute(query).fetchall()
-            if not rows:
-                self._db.resolve_alert("infra:rf_interference")
-                return
-            parts = []
+            prefix = "infra:rf_interference:"
+            active_keys = set()
             for device_mac, device_name, r24, r5, r6 in rows:
                 name  = device_name or device_mac
                 bands = []
                 if r24 and r24 > 20: bands.append(f"2.4GHz {r24:.0f}%")
                 if r5  and r5  > 20: bands.append(f"5GHz {r5:.0f}%")
                 if r6  and r6  > 20: bands.append(f"6GHz {r6:.0f}%")
-                if bands:
-                    parts.append(f"{name}: {', '.join(bands)}")
-            if not parts:
-                self._db.resolve_alert("infra:rf_interference")
-                return
-            self._db.upsert_alert(
-                source_key = "infra:rf_interference",
-                severity   = "warning",
-                category   = "infrastructure",
-                title      = f"Interferência RF detectada: {len(parts)} dispositivo(s)",
-                message    = "TX retries elevados — " + "; ".join(parts),
-            )
+                if not bands:
+                    continue
+                key = f"{prefix}{device_mac}"
+                active_keys.add(key)
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "warning",
+                    category     = "infrastructure",
+                    title        = f"Interferência RF — {name}",
+                    message      = f"TX retries elevados: {', '.join(bands)}",
+                    entity       = device_mac,
+                    entity_label = name,
+                )
+            self._db.resolve_stale_alerts_by_prefix(prefix, active_keys)
         except Exception as e:
             logger.debug("RF interference detection error: {}", e)

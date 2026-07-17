@@ -1,28 +1,35 @@
 # UniFi Intelligence Hub - Dependencies
-requests>=2.31.0
-urllib3>=2.0.0
-python-dotenv>=1.0.0
+#
+# Pins exatos das versões testadas em produção (não use >= sem teto: um
+# `pip install` futuro pode puxar uma versão com API removida — foi
+# exatamente isso que quebrou `use_container_width` no Streamlit em
+# 2026-07-16, já passado do prazo de remoção anunciado). Para atualizar,
+# suba a versão deliberadamente e rode a suíte de smoke test (AppTest) antes
+# de subir em produção — não deixe o pip decidir por você.
+requests==2.34.2
+urllib3==2.7.0
+python-dotenv==1.2.2
 
 # Database
-SQLAlchemy>=2.0.0
+SQLAlchemy==2.0.49
 # psycopg2-binary>=2.9.9  # Uncomment for PostgreSQL support
 
 # Dashboard
-streamlit>=1.35.0
-plotly>=5.18.0
-pandas>=2.1.0
+streamlit==1.57.0
+plotly==6.7.0
+pandas==3.0.3
 
 # Reports
-fpdf2>=2.7.0
-matplotlib>=3.8.0
+fpdf2==2.8.7
+matplotlib==3.10.9
 
 # Scheduling & Logging
-schedule>=1.2.0
-loguru>=0.7.0
+schedule==1.2.2
+loguru==0.7.3
 
 # AI Agent
-anthropic>=0.40.0
+anthropic==0.104.1
 
 # Utilities
-python-dateutil>=2.8.2
-pytz>=2024.1
+python-dateutil==2.9.0.post0
+pytz==2026.2

@@ -831,23 +831,108 @@ class DataCollector:
     # Step 5c: Rogue AP scan
     # ------------------------------------------------------------------
 
+    def _get_legit_wifi_bssids_ssids(self) -> Tuple[set, set, Dict[str, str]]:
+        """BSSIDs, SSIDs e nomes de AP legítimos, derivados dos vap_table dos APs gerenciados pelo controller."""
+        legit_bssids: set = set()
+        legit_ssids: set = set()
+        ap_name_by_mac: Dict[str, str] = {}
+        try:
+            for dev in self._api.get_devices():
+                ap_mac = (dev.get("mac") or "").lower()
+                if ap_mac and dev.get("name"):
+                    ap_name_by_mac[ap_mac] = dev["name"]
+                for vap in (dev.get("vap_table") or []):
+                    bssid = (vap.get("bssid") or "").lower()
+                    essid = vap.get("essid")
+                    if bssid:
+                        legit_bssids.add(bssid)
+                    if essid:
+                        legit_ssids.add(essid)
+        except Exception as exc:
+            logger.debug("Erro ao carregar BSSIDs/SSIDs legítimos: {}", exc)
+        return legit_bssids, legit_ssids, ap_name_by_mac
+
     def _collect_rogue_aps(self) -> None:
         rogue_list = self._api.get_rogue_aps()
+        legit_bssids, legit_ssids, ap_name_by_mac = self._get_legit_wifi_bssids_ssids()
+
+        # O controller reporta uma leitura por AP gerenciado que detectou o mesmo BSSID —
+        # agrupamos para poder comparar sinal entre APs (triangulação física).
+        by_bssid: Dict[str, List[Dict]] = {}
         for r in rogue_list:
             bssid = (r.get("bssid") or r.get("mac") or "").lower()
             if not bssid:
                 continue
+            by_bssid.setdefault(bssid, []).append(r)
+
+        spoofed = []
+        for bssid, entries in by_bssid.items():
+            ssid = next((e.get("essid") or e.get("ssid") for e in entries if (e.get("essid") or e.get("ssid"))), None)
+            is_rogue_flag = any(bool(e.get("is_rogue")) for e in entries)
+            # sinal em dBm (campo "signal") é o valor comparável — "rssi" aqui é uma métrica
+            # relativa (signal - noise floor), não deve ser usada como se fosse dBm
+            strongest = max(entries, key=lambda e: (e.get("signal") if e.get("signal") is not None else -999))
+
             self._db.upsert_rogue_ap({
                 "bssid":    bssid,
-                "ssid":     r.get("ssid"),
-                "channel":  r.get("channel"),
-                "signal":   r.get("rssi") or r.get("signal"),
-                "security": r.get("security") or r.get("security_proto"),
-                "is_rogue": r.get("is_rogue", False),
-                "ap_mac":   (r.get("ap_mac") or "").lower() or None,
+                "ssid":     ssid,
+                "channel":  strongest.get("channel"),
+                "signal":   strongest.get("signal"),
+                "security": strongest.get("security") or strongest.get("security_proto"),
+                "is_rogue": is_rogue_flag,
+                "ap_mac":   (strongest.get("ap_mac") or "").lower() or None,
             })
+
+            is_spoof = bool(ssid and legit_ssids and ssid in legit_ssids and bssid not in legit_bssids)
+
+            if is_rogue_flag or is_spoof:
+                for e in entries:
+                    ap_mac = (e.get("ap_mac") or "").lower()
+                    if not ap_mac:
+                        continue
+                    self._db.upsert_rogue_ap_sighting(
+                        bssid   = bssid,
+                        ap_mac  = ap_mac,
+                        ap_name = ap_name_by_mac.get(ap_mac, ap_mac),
+                        signal  = e.get("signal"),
+                    )
+
+            if is_spoof:
+                per_ap = sorted(
+                    (
+                        (ap_name_by_mac.get((e.get("ap_mac") or "").lower(), e.get("ap_mac")), e.get("signal"))
+                        for e in entries if e.get("ap_mac") and e.get("signal") is not None
+                    ),
+                    key=lambda x: x[1], reverse=True,
+                )
+                spoofed.append((ssid, bssid, per_ap))
+
+        evil_twin_prefix = "security:evil_twin:"
+        active_evil_twin_keys = set()
+        for ssid, bssid, per_ap in spoofed:
+            key = f"{evil_twin_prefix}{bssid}"
+            active_evil_twin_keys.add(key)
+            if per_ap:
+                cmp_str = " | ".join(f"{name}: {sig}dBm" for name, sig in per_ap)
+                message = (
+                    f"BSSID não reconhecido transmitindo SSID corporativa \"{ssid}\": "
+                    f"{cmp_str} → mais forte em {per_ap[0][0]}."
+                )
+            else:
+                message = f"BSSID não reconhecido ({bssid}) transmitindo SSID corporativa \"{ssid}\"."
+            self._db.upsert_alert(
+                source_key   = key,
+                severity     = "critical",
+                category     = "security",
+                title        = f"Possível evil twin — SSID \"{ssid}\"",
+                message      = message,
+                entity       = f"rogue_bssid:{bssid}",
+                entity_label = f"{ssid} ({bssid})",
+            )
+        self._db.resolve_stale_alerts_by_prefix(evil_twin_prefix, active_evil_twin_keys)
+
         if rogue_list:
-            logger.debug("Rogue APs updated: {} entries", len(rogue_list))
+            logger.debug("Rogue APs updated: {} bssids ({} spoofed)", len(by_bssid), len(spoofed))
 
     # ------------------------------------------------------------------
     # Step 4: DPI traffic snapshot
@@ -1767,9 +1852,59 @@ class DataCollector:
             self._check_vpn_alerts()
             self._check_wan_alerts()
             self._check_security_alerts()
+            self._check_performance_alerts()
+            self._check_packet_loss_alerts()
             self._check_collector_health()
         except Exception as exc:
             logger.debug("Alert check error (non-critical): {}", exc)
+
+    def _check_performance_alerts(self) -> None:
+        """
+        Queda de performance na experiência Wi-Fi (não confundir com link down).
+        Usa o satisfaction score (0-100) que o próprio UniFi calcula a partir de
+        retries, latência do ar e taxa de erro — média das últimas 3 leituras
+        (~3min) para não reagir a um blip isolado.
+        """
+        ap_df = self._db.get_latest_ap_stats()
+        if ap_df.empty:
+            return
+        for _, row in ap_df.iterrows():
+            if row.get("device_role") != "access_point":
+                continue
+            mac  = row.get("mac")
+            name = row.get("name") or mac
+            key  = f"perf:ap_satisfaction:{mac}"
+            avg_sat = self._db.get_recent_ap_satisfaction(mac, samples=3)
+            if avg_sat is None:
+                continue
+            if avg_sat < 70:
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "critical",
+                    category     = "performance",
+                    title        = f"Queda de performance Wi-Fi — {name} ({avg_sat:.0f}/100)",
+                    message      = (
+                        f"Satisfaction score médio de {name} caiu para {avg_sat:.0f}/100 "
+                        "nas últimas leituras (interferência, congestionamento ou retries altos)."
+                    ),
+                    entity       = mac,
+                    entity_label = name,
+                )
+            elif avg_sat < 85:
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "warning",
+                    category     = "performance",
+                    title        = f"Performance Wi-Fi degradada — {name} ({avg_sat:.0f}/100)",
+                    message      = (
+                        f"Satisfaction score médio de {name} está em {avg_sat:.0f}/100 "
+                        "— abaixo do normal. Monitorar."
+                    ),
+                    entity       = mac,
+                    entity_label = name,
+                )
+            else:
+                self._db.resolve_alert(key)
 
     def _check_vpn_alerts(self) -> None:
         vpn_df = self._db.get_vpn_status()
@@ -1781,15 +1916,17 @@ class DataCollector:
             key        = f"vpn:{name}"
             if not is_running:
                 self._db.upsert_alert(
-                    source_key = key,
-                    severity   = "critical",
-                    category   = "vpn",
-                    title      = f"VPN {name} — Desconectada",
-                    message    = (
+                    source_key   = key,
+                    severity     = "critical",
+                    category     = "vpn",
+                    title        = f"VPN {name} — Desconectada",
+                    message      = (
                         f"Túnel IPSec '{name}' está offline. "
                         f"IP remoto: {row.get('remote_ip') or '?'}. "
                         f"Verifique conectividade do link de saída."
                     ),
+                    entity       = f"vpn_tunnel:{name}",
+                    entity_label = name,
                 )
             else:
                 self._db.resolve_alert(key)
@@ -1804,16 +1941,19 @@ class DataCollector:
             is_ok   = str(row.get("status", "")).lower() == "ok"
             key     = f"wan:{iface}"
             lat_key = f"wan:latency:{iface}"
+            wan_entity = f"wan_iface:{iface}"
             if not is_ok:
                 self._db.upsert_alert(
-                    source_key = key,
-                    severity   = "critical",
-                    category   = "wan",
-                    title      = f"Link {iface} — Offline",
-                    message    = (
+                    source_key   = key,
+                    severity     = "critical",
+                    category     = "wan",
+                    title        = f"Link {iface} — Offline",
+                    message      = (
                         f"Interface {iface} está sem conectividade. "
                         f"IP: {row.get('wan_ip') or 'desconhecido'}."
                     ),
+                    entity       = wan_entity,
+                    entity_label = iface,
                 )
                 self._db.resolve_alert(lat_key)
             else:
@@ -1825,30 +1965,83 @@ class DataCollector:
                     ratio = current_lat / baseline_lat
                     if ratio >= 3.0:
                         self._db.upsert_alert(
-                            source_key = lat_key,
-                            severity   = "critical",
-                            category   = "wan",
-                            title      = f"Latência {iface} crítica — {int(current_lat)}ms ({ratio:.1f}× baseline)",
-                            message    = (
+                            source_key   = lat_key,
+                            severity     = "critical",
+                            category     = "wan",
+                            title        = f"Latência {iface} crítica — {int(current_lat)}ms ({ratio:.1f}× baseline)",
+                            message      = (
                                 f"Latência {int(current_lat)}ms está {ratio:.1f}× acima do "
                                 f"baseline histórico ({baseline_lat:.0f}ms). Possível degradação de link."
                             ),
+                            entity       = wan_entity,
+                            entity_label = iface,
                         )
                     elif ratio >= 1.5:
                         self._db.upsert_alert(
-                            source_key = lat_key,
-                            severity   = "warning",
-                            category   = "wan",
-                            title      = f"Latência {iface} elevada — {int(current_lat)}ms ({ratio:.1f}× baseline)",
-                            message    = (
+                            source_key   = lat_key,
+                            severity     = "warning",
+                            category     = "wan",
+                            title        = f"Latência {iface} elevada — {int(current_lat)}ms ({ratio:.1f}× baseline)",
+                            message      = (
                                 f"Latência {int(current_lat)}ms está {ratio:.1f}× acima do "
                                 f"baseline ({baseline_lat:.0f}ms). Monitorar estabilidade do link."
                             ),
+                            entity       = wan_entity,
+                            entity_label = iface,
                         )
                     else:
                         self._db.resolve_alert(lat_key)
                 else:
                     self._db.resolve_alert(lat_key)
+
+    def _check_packet_loss_alerts(self) -> None:
+        """
+        Packet loss nas portas do switch/gateway. Diferente de latência (que varia
+        naturalmente por horário/link), perda de pacote deveria ficar sempre perto
+        de zero — por isso usamos limiar absoluto sobre uma janela de tempo, não
+        baseline relativo como no caso da latência WAN.
+        """
+        df = self._db.get_port_drop_deltas(window_minutes=10)
+        if df.empty:
+            return
+        dev_df = self._db.get_latest_ap_stats()
+        dev_name_by_mac = (
+            dict(zip(dev_df["mac"], dev_df["name"])) if not dev_df.empty else {}
+        )
+        for _, row in df.iterrows():
+            mac, idx = row["device_mac"], row["port_idx"]
+            name       = row.get("port_name") or f"porta {idx}"
+            dev_label  = dev_name_by_mac.get(mac) or mac
+            key   = f"perf:packet_loss:{mac}:{idx}"
+            total = (row.get("rx_delta") or 0) + (row.get("tx_delta") or 0)
+            mins  = max(1, int(row["elapsed_s"] // 60))
+            if total >= 50:
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "critical",
+                    category     = "performance",
+                    title        = f"Packet loss crítico — {dev_label} {name} ({int(total)} pacotes/{mins}min)",
+                    message      = (
+                        f"{int(total)} pacotes descartados em {dev_label} ({name}) nos últimos {mins}min. "
+                        "Verifique cabo, porta física ou interferência."
+                    ),
+                    entity       = mac,
+                    entity_label = dev_label,
+                )
+            elif total >= 5:
+                self._db.upsert_alert(
+                    source_key   = key,
+                    severity     = "warning",
+                    category     = "performance",
+                    title        = f"Packet loss detectado — {dev_label} {name} ({int(total)} pacotes/{mins}min)",
+                    message      = (
+                        f"{int(total)} pacotes descartados em {dev_label} ({name}) nos últimos {mins}min. Monitorar."
+                    ),
+                    entity       = mac,
+                    entity_label = dev_label,
+                )
+            else:
+                self._db.resolve_alert(key)
 
     def _check_collector_health(self) -> None:
         """Alerta se o collector estiver travado ou atrasado."""
@@ -1899,22 +2092,28 @@ class DataCollector:
             self._db.resolve_alert("system:collector")
 
     def _check_security_alerts(self) -> None:
+        self._db.clear_stale_suspicious(max_age_days=7)
         sus_df = self._db.get_suspicious_clients()
+        prefix = "security:suspicious_burst:"
         if sus_df.empty:
-            self._db.resolve_alert("security:suspicious_burst")
+            self._db.resolve_stale_alerts_by_prefix(prefix, set())
             return
-        count = len(sus_df)
-        names = ", ".join(
-            str(r.get("name") or r.get("mac") or "?")
-            for _, r in sus_df.head(3).iterrows()
-        )
-        self._db.upsert_alert(
-            source_key = "security:suspicious_burst",
-            severity   = "warning",
-            category   = "security",
-            title      = f"{count} dispositivo(s) suspeito(s) detectado(s)",
-            message    = (
-                f"Motor de auditoria detectou burst de bloqueios: {names}"
-                + (" e outros." if count > 3 else ".")
-            ),
-        )
+        active_keys = set()
+        for _, r in sus_df.iterrows():
+            mac  = r.get("mac") or "?"
+            name = r.get("name") or mac
+            key  = f"{prefix}{mac}"
+            active_keys.add(key)
+            self._db.upsert_alert(
+                source_key   = key,
+                severity     = "warning",
+                category     = "security",
+                title        = f"Dispositivo suspeito — {name}",
+                message      = (
+                    f"Motor de auditoria: {r.get('reason') or 'burst de bloqueios'} "
+                    f"({int(r.get('total_blocks') or 0)} bloqueios totais)."
+                ),
+                entity       = mac,
+                entity_label = name,
+            )
+        self._db.resolve_stale_alerts_by_prefix(prefix, active_keys)

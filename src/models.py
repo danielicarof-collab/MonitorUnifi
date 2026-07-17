@@ -315,7 +315,23 @@ class RogueAP(Base):
     signal     = Column(Integer)
     security   = Column(String(100))
     is_rogue   = Column(Boolean, default=True)
-    ap_mac     = Column(String(17))   # MAC do AP que detectou
+    ap_mac     = Column(String(17))   # MAC do AP que detectou (última leitura)
+
+
+class RogueAPSighting(Base):
+    """Leitura de sinal por AP gerenciado — permite comparar RSSI entre APs para triangulação física."""
+    __tablename__ = "rogue_ap_sightings"
+
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    bssid     = Column(String(17), index=True)
+    ap_mac    = Column(String(17))
+    ap_name   = Column(String(100))
+    signal    = Column(Integer)
+    timestamp = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_rogue_sighting_bssid_ap", "bssid", "ap_mac", unique=True),
+    )
 
 
 class WANThroughput(Base):
@@ -392,8 +408,16 @@ class Alert(Base):
     is_active   = Column(Boolean, default=True, index=True)
     source_key  = Column(String(255), index=True)  # e.g. "vpn:ALARES-DC", "wan:WAN2"
 
+    # Correlação — entidade física/lógica afetada (MAC de AP, nome de interface WAN,
+    # nome de túnel VPN...). Alertas ativos com a mesma entity são agrupados como um
+    # único "incidente" na UI em vez de aparecerem como cards soltos e desconexos.
+    # NULL = alerta já é agregado/global por natureza (não tem 1 dono só).
+    entity       = Column(String(255), index=True, nullable=True)
+    entity_label = Column(String(255), nullable=True)  # nome amigável p/ exibição, ex: "AP-01"
+
     __table_args__ = (
         Index("ix_alert_active_ts", "is_active", "created_at"),
+        Index("ix_alert_active_entity", "is_active", "entity"),
     )
 
 

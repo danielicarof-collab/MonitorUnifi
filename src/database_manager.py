@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 
 from src.models import (
-    Base, Client, ClientSnapshot, APStat, RogueAP,
+    Base, Client, ClientSnapshot, APStat, RogueAP, RogueAPSighting,
     CollectionState, DPITraffic, FirewallBlock, Threat, VPNStatus, WANStatus,
     DeviceStat, NetworkStat, PortStat, SpeedtestResult,
     WANThroughput, FirewallRule, PortForward, DashboardStat, Alert, AgentInsight,
@@ -82,6 +82,9 @@ class DatabaseManager:
             "ALTER TABLE vpn_status ADD COLUMN source VARCHAR(30)",
             # v8 — canal 6GHz em ap_stats (APs tri-band, ex.: U7 Pro Max)
             "ALTER TABLE ap_stats ADD COLUMN channel_6g INTEGER",
+            # v9 — correlação de alertas por entidade (MAC de AP, interface WAN, túnel VPN...)
+            "ALTER TABLE alerts ADD COLUMN entity VARCHAR(255)",
+            "ALTER TABLE alerts ADD COLUMN entity_label VARCHAR(255)",
         ]
         with self._engine.connect() as conn:
             for sql in migrations:
@@ -486,6 +489,26 @@ class DatabaseManager:
                 client.suspicious_reason = reason
                 sess.commit()
                 logger.warning("Marked {} as suspicious: {}", mac, reason)
+
+    def clear_stale_suspicious(self, max_age_days: int = 7) -> int:
+        """Remove a flag de suspeito de clientes sem atividade (last_seen) há mais de max_age_days."""
+        cutoff = datetime.utcnow() - timedelta(days=max_age_days)
+        with self._session() as sess:
+            rows = (
+                sess.query(Client)
+                .filter(Client.is_suspicious.is_(True), Client.last_seen < cutoff)
+                .all()
+            )
+            for client in rows:
+                logger.info(
+                    "Suspicious flag expirada para {} (inativo desde {})",
+                    client.mac, client.last_seen,
+                )
+                client.is_suspicious = False
+                client.suspicious_reason = None
+            if rows:
+                sess.commit()
+            return len(rows)
 
     def get_top_violators_24h(self, min_blocks: int = 100) -> pd.DataFrame:
         """Clientes com alto volume de bloqueios nas últimas 24h (detecção sustentada)."""
@@ -1101,6 +1124,66 @@ class DatabaseManager:
             "timestamp":       r.timestamp,
         } for r in rows])
 
+    def get_port_drop_deltas(self, window_minutes: int = 10) -> pd.DataFrame:
+        """
+        Delta de rx_dropped/tx_dropped por porta entre a leitura mais antiga e a mais
+        recente dentro da janela. O contador do UniFi é cumulativo desde o boot do
+        dispositivo, então o valor absoluto não diz nada — o que importa é o quanto
+        aumentou no período (taxa de descarte de pacotes).
+        """
+        cutoff = datetime.utcnow() - timedelta(minutes=window_minutes)
+        with self._session() as sess:
+            rows = (
+                sess.query(PortStat)
+                .filter(PortStat.timestamp >= cutoff)
+                .order_by(PortStat.timestamp.asc())
+                .all()
+            )
+        by_port: Dict[Tuple[str, int], List[PortStat]] = {}
+        for r in rows:
+            by_port.setdefault((r.device_mac, r.port_idx), []).append(r)
+
+        results = []
+        for (mac, idx), samples_ in by_port.items():
+            if len(samples_) < 2:
+                continue
+            oldest, newest = samples_[0], samples_[-1]
+            if oldest.rx_dropped is None or newest.rx_dropped is None:
+                continue
+            elapsed = (newest.timestamp - oldest.timestamp).total_seconds()
+            if elapsed <= 0:
+                continue
+            rx_delta = newest.rx_dropped - oldest.rx_dropped
+            tx_delta = (newest.tx_dropped or 0) - (oldest.tx_dropped or 0)
+            if rx_delta < 0 or tx_delta < 0:
+                # Contador resetou (reboot do device) — ignora este ciclo
+                continue
+            results.append({
+                "device_mac": mac,
+                "port_idx":   idx,
+                "port_name":  newest.port_name or f"port{idx}",
+                "is_up":      newest.is_up,
+                "rx_delta":   rx_delta,
+                "tx_delta":   tx_delta,
+                "elapsed_s":  elapsed,
+            })
+        return pd.DataFrame(results)
+
+    def get_recent_ap_satisfaction(self, mac: str, samples: int = 3) -> Optional[float]:
+        """Média do satisfaction score (0-100, experiência Wi-Fi) das últimas N leituras de um AP."""
+        with self._session() as sess:
+            rows = (
+                sess.query(APStat.satisfaction)
+                .filter(APStat.mac == mac, APStat.satisfaction.isnot(None))
+                .order_by(APStat.timestamp.desc())
+                .limit(samples)
+                .all()
+            )
+        vals = [r[0] for r in rows if r[0] is not None]
+        if not vals:
+            return None
+        return sum(vals) / len(vals)
+
     # ------------------------------------------------------------------
     # RogueAP methods
     # ------------------------------------------------------------------
@@ -1139,6 +1222,50 @@ class DatabaseManager:
             "first_seen": r.first_seen,
             "last_seen":  r.last_seen,
         } for r in rows])
+
+    def upsert_rogue_ap_sighting(self, bssid: str, ap_mac: str, ap_name: str, signal: Any) -> None:
+        """Registra a leitura de sinal de um BSSID por um AP gerenciado específico (para triangulação)."""
+        bssid = (bssid or "").lower()
+        ap_mac = (ap_mac or "").lower()
+        if not bssid or not ap_mac:
+            return
+        with self._session() as sess:
+            rec = sess.query(RogueAPSighting).filter_by(bssid=bssid, ap_mac=ap_mac).first()
+            if rec is None:
+                rec = RogueAPSighting(bssid=bssid, ap_mac=ap_mac)
+                sess.add(rec)
+            rec.ap_name   = ap_name
+            rec.signal    = signal
+            rec.timestamp = datetime.utcnow()
+            sess.commit()
+
+    def get_active_rogue_signal_comparison(self) -> pd.DataFrame:
+        """Para cada BSSID atualmente marcado is_rogue=True, retorna a leitura de sinal por AP gerenciado."""
+        with self._session() as sess:
+            rogue_bssids = [
+                r.bssid for r in sess.query(RogueAP.bssid).filter_by(is_rogue=True).all()
+            ]
+            if not rogue_bssids:
+                return pd.DataFrame()
+            rogues = {
+                r.bssid: r for r in sess.query(RogueAP).filter(RogueAP.bssid.in_(rogue_bssids)).all()
+            }
+            sightings = (
+                sess.query(RogueAPSighting)
+                .filter(RogueAPSighting.bssid.in_(rogue_bssids))
+                .order_by(RogueAPSighting.bssid, RogueAPSighting.signal.desc())
+                .all()
+            )
+        if not sightings:
+            return pd.DataFrame()
+        return pd.DataFrame([{
+            "bssid":     s.bssid,
+            "ssid":      rogues[s.bssid].ssid if s.bssid in rogues else None,
+            "ap_mac":    s.ap_mac,
+            "ap_name":   s.ap_name or s.ap_mac,
+            "signal":    s.signal,
+            "timestamp": s.timestamp,
+        } for s in sightings])
 
     def get_online_clients_count(self, minutes: int = 5) -> int:
         """Conta clientes vistos nos últimos N minutos via Client.last_seen."""
@@ -1497,6 +1624,38 @@ class DatabaseManager:
             )
         return {iface: round(float(avg), 1) for iface, avg in rows if avg}
 
+    def get_wan_latency_sparkline(self, iface: str, points: int = 30) -> List[float]:
+        """Últimas N leituras de latência (ms) de uma interface — pra sparkline, sem resample."""
+        with self._session() as sess:
+            rows = (
+                sess.query(WANStatus.latency_ms)
+                .filter(
+                    WANStatus.interface == iface,
+                    WANStatus.status == "ok",
+                    WANStatus.latency_ms.isnot(None),
+                )
+                .order_by(WANStatus.timestamp.desc())
+                .limit(points)
+                .all()
+            )
+        return [float(r[0]) for r in reversed(rows) if r[0] is not None]
+
+    def get_blocks_hourly(self, hours: int = 12) -> List[int]:
+        """Bloqueios de firewall por hora, últimas N horas (mais antigo primeiro) — pra sparkline."""
+        since = datetime.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours - 1)
+        with self._session() as sess:
+            rows = (
+                sess.query(FirewallBlock.timestamp)
+                .filter(FirewallBlock.timestamp >= since)
+                .all()
+            )
+        buckets = [0] * hours
+        for (ts,) in rows:
+            idx = int((ts - since).total_seconds() // 3600)
+            if 0 <= idx < hours:
+                buckets[idx] += 1
+        return buckets
+
     def get_wan_latency_history(self, hours: int = 24) -> pd.DataFrame:
         """Histórico de latência WAN das últimas N horas, amostrado a cada 5min."""
         since = datetime.utcnow() - timedelta(hours=hours)
@@ -1807,8 +1966,15 @@ class DatabaseManager:
         category: str,
         title: str,
         message: str,
+        entity: Optional[str] = None,
+        entity_label: Optional[str] = None,
     ) -> bool:
         """Create a new alert or update title/message if they changed.
+
+        `entity`/`entity_label` identificam a entidade física/lógica afetada
+        (MAC de AP, nome de interface WAN, nome de túnel VPN...) — usados pra
+        agrupar alertas correlatos como um único incidente na UI. Deixe None
+        para alertas que já são agregados/globais por natureza.
 
         Returns True when a NEW alert was created (used to trigger the
         optional TomTicket integration only once per incident, not on
@@ -1823,12 +1989,14 @@ class DatabaseManager:
             )
             if existing is None:
                 sess.add(Alert(
-                    severity   = severity,
-                    category   = category,
-                    title      = title,
-                    message    = message,
-                    is_active  = True,
-                    source_key = source_key,
+                    severity     = severity,
+                    category     = category,
+                    title        = title,
+                    message      = message,
+                    is_active    = True,
+                    source_key   = source_key,
+                    entity       = entity,
+                    entity_label = entity_label,
                 ))
                 sess.commit()
                 logger.warning("🚨 Alerta criado [{}]: {}", severity.upper(), title)
@@ -1836,6 +2004,10 @@ class DatabaseManager:
             elif existing.title != title or existing.message != message:
                 existing.title   = title
                 existing.message = message
+                if entity is not None:
+                    existing.entity = entity
+                if entity_label is not None:
+                    existing.entity_label = entity_label
                 sess.commit()
                 logger.info("🔄 Alerta atualizado [{}]: {}", source_key, title)
 
@@ -1858,6 +2030,28 @@ class DatabaseManager:
                 sess.commit()
                 logger.info("✅ Alerta resolvido: {}", source_key)
 
+    def resolve_stale_alerts_by_prefix(self, prefix: str, active_keys: set) -> None:
+        """
+        Resolve alertas ativos cujo source_key começa com `prefix` mas não está em
+        `active_keys` — sincroniza um conjunto de alertas por-entidade (ex: um alerta
+        por AP com RF interference) quando o conjunto de entidades afetadas muda a
+        cada ciclo, sem precisar rastrear estado manualmente entre chamadas.
+        """
+        with self._session() as sess:
+            rows = (
+                sess.query(Alert)
+                .filter(Alert.source_key.like(f"{prefix}%"), Alert.is_active.is_(True))
+                .all()
+            )
+            stale = [r for r in rows if r.source_key not in active_keys]
+            for r in stale:
+                r.is_active   = False
+                r.resolved_at = datetime.utcnow()
+            if stale:
+                sess.commit()
+                for r in stale:
+                    logger.info("✅ Alerta resolvido: {}", r.source_key)
+
     def get_active_alerts(self) -> pd.DataFrame:
         """All currently active (unresolved) alerts, newest first."""
         with self._session() as sess:
@@ -1870,14 +2064,71 @@ class DatabaseManager:
         if not rows:
             return pd.DataFrame()
         return pd.DataFrame([{
-            "id":          r.id,
-            "created_at":  r.created_at,
-            "severity":    r.severity,
-            "category":    r.category,
-            "title":       r.title,
-            "message":     r.message,
-            "source_key":  r.source_key,
+            "id":           r.id,
+            "created_at":   r.created_at,
+            "severity":     r.severity,
+            "category":     r.category,
+            "title":        r.title,
+            "message":      r.message,
+            "source_key":   r.source_key,
+            "entity":       r.entity,
+            "entity_label": r.entity_label,
         } for r in rows])
+
+    _SEV_RANK = {"critical": 0, "warning": 1, "info": 2}
+
+    def get_active_alerts_grouped(self) -> List[Dict[str, Any]]:
+        """
+        Alertas ativos agrupados por entidade (mesmo AP, mesma interface WAN,
+        mesmo túnel VPN...) — correlação simples de causa raiz. Alertas sem
+        entidade (já são agregados/globais, ex.: RF interference cobrindo
+        vários dispositivos de uma vez) viram grupos de 1 item cada, então a
+        UI pode renderizar tudo com o mesmo componente.
+
+        Retorna lista ordenada por severidade mais grave primeiro, depois
+        por incidentes com mais alertas correlacionados primeiro.
+        """
+        with self._session() as sess:
+            rows = (
+                sess.query(Alert)
+                .filter_by(is_active=True)
+                .order_by(Alert.created_at.desc())
+                .all()
+            )
+        if not rows:
+            return []
+
+        groups: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            # cada alerta sem entidade vira seu próprio grupo (chave única por id)
+            key = f"entity:{r.entity}" if r.entity else f"solo:{r.id}"
+            if key not in groups:
+                groups[key] = {
+                    "entity":       r.entity,
+                    "entity_label": r.entity_label,
+                    "alerts":       [],
+                }
+            groups[key]["alerts"].append({
+                "id":         r.id,
+                "created_at": r.created_at,
+                "severity":   r.severity,
+                "category":   r.category,
+                "title":      r.title,
+                "message":    r.message,
+                "source_key": r.source_key,
+            })
+
+        result = []
+        for g in groups.values():
+            sevs = [a["severity"] for a in g["alerts"]]
+            worst = min(sevs, key=lambda s: self._SEV_RANK.get(s, 9))
+            g["severity"]  = worst
+            g["count"]     = len(g["alerts"])
+            g["alerts"].sort(key=lambda a: self._SEV_RANK.get(a["severity"], 9))
+            result.append(g)
+
+        result.sort(key=lambda g: (self._SEV_RANK.get(g["severity"], 9), -g["count"]))
+        return result
 
     def get_alert_history(self, days: int = 7) -> pd.DataFrame:
         """All alerts (active + resolved) from the last N days."""
