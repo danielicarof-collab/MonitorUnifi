@@ -597,7 +597,7 @@ def _rogue_signal(db: DatabaseManager) -> None:
     SSID "{ssid}" — <span style="color:{C['text3']}; font-family:'JetBrains Mono',monospace; font-weight:400;">{bssid_s}</span></div>
   <div style="color:{C['text3']}; font-size:9px; margin-bottom:8px;">
     Sinal mais forte indica AP mais próximo fisicamente do transmissor não autorizado.</div>
-  {bars}
+  {bars.strip()}
 </div>"""
 
     st.markdown(cards_html, unsafe_allow_html=True)
@@ -711,7 +711,7 @@ def _alerts(db: DatabaseManager) -> None:
     </div>
     <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">{newest_age}</div>
   </div>
-  {sub_html}
+  {sub_html.strip()}
 </div>
 """
     st.markdown(rows_html, unsafe_allow_html=True)
