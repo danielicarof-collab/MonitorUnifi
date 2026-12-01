@@ -158,10 +158,10 @@ def test_insufficient_windows_no_change():
 
 def test_vpn_real_status():
     db, api, col = _setup()
-    api.nets = [{"_id": "n1", "name": "VIVO-DC", "ipsec_peer_ip": "201.76.148.62"},
-                {"_id": "n2", "name": "ALARES-DC", "ipsec_peer_ip": "201.76.148.62"}]
+    api.nets = [{"_id": "n1", "name": "VIVO-DC", "ipsec_peer_ip": "203.0.113.10"},
+                {"_id": "n2", "name": "ALARES-DC", "ipsec_peer_ip": "203.0.113.10"}]
     api.conns = [{"network_id": "n1", "status": "CONNECTED", "assoc_time": int(time.time()) - 100,
-                  "remote_ip": "201.76.148.62"},
+                  "remote_ip": "203.0.113.10"},
                  {"network_id": "n2", "status": "DISCONNECTED"}]
     col._collect_vpn_status()
     with db._session() as s:
