@@ -27,7 +27,7 @@ def _run_dashboard_page(label: str | None = None):
     at.run(timeout=30)
     assert not at.exception, f"Exceção ao carregar dashboard (inicial): {at.exception}"
     if label:
-        at.radio[0].set_value(label).run(timeout=30)
+        at.sidebar.radio[0].set_value(label).run(timeout=30)
         assert not at.exception, f"Exceção na página '{label}': {at.exception}"
     return at
 
@@ -36,10 +36,10 @@ def test_dashboard_pages_load_without_exception():
     at = AppTest.from_file(APP_PATH)
     at.run(timeout=30)
     assert not at.exception, f"Exceção ao carregar dashboard (Visão Geral): {at.exception}"
-    labels = list(at.radio[0].options)
+    labels = list(at.sidebar.radio[0].options)
     assert labels, "Sidebar radio de navegação não encontrado ou sem opções"
     for label in labels:
-        at.radio[0].set_value(label).run(timeout=30)
+        at.sidebar.radio[0].set_value(label).run(timeout=30)
         assert not at.exception, f"Exceção na página '{label}': {at.exception}"
 
 
@@ -51,6 +51,6 @@ def test_noc_loads_without_exception():
 
 if __name__ == "__main__":
     test_dashboard_pages_load_without_exception()
-    print("OK: dashboard (7 páginas) carregou sem exceção")
+    print("OK: dashboard (8 páginas) carregou sem exceção")
     test_noc_loads_without_exception()
     print("OK: NOC carregou sem exceção")
