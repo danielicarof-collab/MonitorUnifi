@@ -23,6 +23,7 @@ from src.models import (
     TrafficFlow, WanEvent,
 )
 from src.tomticket_client import maybe_open_ticket
+from src.notifier import notify_alert
 
 
 class DatabaseManager:
@@ -2071,6 +2072,8 @@ class DatabaseManager:
 
         if created:
             maybe_open_ticket(source_key, severity, category, title, message)
+            notify_alert(source_key, severity, category, title, message,
+                         entity_label=entity_label)
         return created
 
     def resolve_alert(self, source_key: str) -> None:
@@ -2087,6 +2090,9 @@ class DatabaseManager:
                     row.resolved_at = datetime.utcnow()
                 sess.commit()
                 logger.info("✅ Alerta resolvido: {}", source_key)
+                r0 = rows[0]
+                notify_alert(source_key, r0.severity, r0.category, r0.title, r0.message,
+                             resolved=True, entity_label=r0.entity_label)
 
     def resolve_stale_alerts_by_prefix(self, prefix: str, active_keys: set) -> None:
         """
@@ -2109,6 +2115,8 @@ class DatabaseManager:
                 sess.commit()
                 for r in stale:
                     logger.info("✅ Alerta resolvido: {}", r.source_key)
+                    notify_alert(r.source_key, r.severity, r.category, r.title, r.message,
+                                 resolved=True, entity_label=r.entity_label)
 
     def get_active_alerts(self) -> pd.DataFrame:
         """All currently active (unresolved) alerts, newest first."""

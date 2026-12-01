@@ -294,6 +294,14 @@ def cmd_ui() -> None:
     )
 
 
+def cmd_notify_test() -> None:
+    """Envia uma mensagem de teste para os canais de notificação configurados no .env."""
+    from src import notifier
+    print("Canais configurados:", ", ".join(notifier.channels()) or "nenhum")
+    for canal, resultado in notifier.send_test().items():
+        print(f"  {canal}: {resultado}")
+
+
 # ------------------------------------------------------------------
 # Entry point
 # ------------------------------------------------------------------
@@ -305,6 +313,7 @@ COMMANDS = {
     "init-db":      cmd_init_db,
     "diagnose":     cmd_diagnose,
     "raw-dump":     cmd_raw_dump,
+    "notify-test":  cmd_notify_test,
 }
 
 if __name__ == "__main__":
