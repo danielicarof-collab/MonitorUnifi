@@ -9,9 +9,10 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     fmt_bytes_rate, fmt_uptime, fmt_bytes,
     metric_card, plotly_dark_layout, section_header, esc,
-    mini_stat,
+    mini_stat, _LOCAL_TZ,
 )
 
 
@@ -51,7 +52,8 @@ def _load_device_history(_db: DatabaseManager, mac: str, hours: int) -> pd.DataF
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_speedtest_history(_db: DatabaseManager) -> pd.DataFrame:
-    return _db.get_speedtest_history(days=30)
+    # 90 dias: speedtest é semanal — com 30 dias o gráfico tinha só 2-4 pontos
+    return _db.get_speedtest_history(days=90)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -263,42 +265,81 @@ def _render_hardware_health(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
             )
             hist = _load_device_history(db, mac, hours)
             if not hist.empty and hist["cpu_pct"].notna().any():
-                fig = go.Figure()
-                if hist["cpu_pct"].notna().any():
-                    fig.add_trace(go.Scatter(
-                        x=hist["timestamp"], y=hist["cpu_pct"],
-                        name="CPU %", mode="lines",
-                        line=dict(color="#58a6ff", width=2),
-                        fill="tozeroy", fillcolor="rgba(88,166,255,0.1)",
-                    ))
-                if hist["memory_pct"].notna().any():
-                    fig.add_trace(go.Scatter(
-                        x=hist["timestamp"], y=hist["memory_pct"],
-                        name="Memória %", mode="lines",
-                        line=dict(color="#ffa657", width=2),
-                    ))
-                if hist["temp_cpu"].notna().any():
-                    fig.add_trace(go.Scatter(
-                        x=hist["timestamp"], y=hist["temp_cpu"],
-                        name="Temp CPU °C", mode="lines",
-                        line=dict(color="#ff7b72", width=2),
-                        yaxis="y2",
-                    ))
+                # Antes: um gráfico só com eixo duplo (% e °C). Agora dois gráficos:
+                # CPU+memória (mesma unidade, um eixo) e temperatura com as faixas
+                # de _temp_color() (55 °C atenção, 70 °C crítico).
+                h = hist.copy()
+                h["ts"] = (pd.to_datetime(h["timestamp"]).dt.tz_localize("UTC")
+                           .dt.tz_convert(_LOCAL_TZ).dt.tz_localize(None))
+                has_temp = h["temp_cpu"].notna().any()
+                cols = st.columns([3, 2]) if has_temp else [st.container()]
+                with cols[0]:
+                    _hw_usage_chart(h, hours)
+                if has_temp:
+                    with cols[1]:
+                        _hw_temp_chart(h, hours)
 
-                layout = plotly_dark_layout()
-                layout.update({
-                    "title":  f"CPU / Memória / Temperatura — últimas {hours}h",
-                    "height": 280,
-                    "xaxis":  {"gridcolor": "#1e3a5f", "zerolinecolor": "#1e3a5f"},
-                    "yaxis":  {"title": "%", "range": [0, 100], "gridcolor": "#1e3a5f"},
-                    "yaxis2": {
-                        "title": "°C", "overlaying": "y", "side": "right",
-                        "showgrid": False, "range": [20, 90],
-                    },
-                    "legend": {"orientation": "h", "y": 1.05},
-                })
-                fig.update_layout(**layout)
-                st.plotly_chart(fig, width="stretch")
+
+# Paleta validada (skill dataviz, modo escuro): CPU azul × memória laranja, ΔE 26
+# sob protanopia; memória também tracejada (a cor não é o único canal).
+_CPU_COLOR  = "#3f8fe8"
+_MEM_COLOR  = "#d97b2b"
+_TEMP_COLOR = "#3f8fe8"
+
+
+def _hw_layout(title: str, hours: int) -> dict:
+    layout = plotly_dark_layout()
+    layout.update({
+        "title":     {"text": title, "font": {"size": 13, "color": "#8b949e"}, "x": 0},
+        "height":    260,
+        "hovermode": "x unified",
+        "xaxis":     {"gridcolor": "#1c2333",
+                      "tickformat": "%H:%M" if hours <= 24 else "%H:%M<br>%d/%m",
+                      "hoverformat": "%d/%m %H:%M"},
+        "yaxis":     {"gridcolor": "#1c2333", "zerolinecolor": "#30363d"},
+        "margin":    {"t": 44, "b": 30, "l": 50, "r": 20},
+        "hoverlabel": {"bgcolor": "#161b22", "bordercolor": "#30363d", "font": {"color": "#e6edf3"}},
+    })
+    return layout
+
+
+def _hw_usage_chart(h: pd.DataFrame, hours: int) -> None:
+    fig = go.Figure()
+    for col, label, color, dash in (
+        ("cpu_pct",    "CPU",     _CPU_COLOR, "solid"),
+        ("memory_pct", "Memória", _MEM_COLOR, "dash"),
+    ):
+        if h[col].notna().any():
+            fig.add_trace(go.Scatter(
+                x=h["ts"], y=h[col], name=label, mode="lines",
+                line={"color": color, "width": 2, "dash": dash},
+                hovertemplate=f"{label}: <b>%{{y:.0f}}%</b><extra></extra>",
+            ))
+    layout = _hw_layout(f"CPU e memória (%) — últimas {hours}h", hours)
+    layout["yaxis"].update({"title": "%", "range": [0, 100]})
+    layout["legend"] = {"orientation": "h", "y": 1.12, "x": 1, "xanchor": "right",
+                        "font": {"color": "#c9d1d9", "size": 11}}
+    fig.update_layout(**layout)
+    show_plotly(fig)
+
+
+def _hw_temp_chart(h: pd.DataFrame, hours: int) -> None:
+    d = h.dropna(subset=["temp_cpu"])
+    fig = go.Figure(go.Scatter(
+        x=d["ts"], y=d["temp_cpu"], name="Temperatura CPU", mode="lines",
+        line={"color": _TEMP_COLOR, "width": 2},
+        hovertemplate="CPU: <b>%{y:.0f} °C</b><extra></extra>",
+    ))
+    top = max(80.0, float(d["temp_cpu"].max()) + 5)
+    for level, color, label in ((55, "#ffa657", "⚠ atenção 55 °C"), (70, "#ff7b72", "✖ crítico 70 °C")):
+        fig.add_hline(y=level, line={"color": color, "width": 1, "dash": "dash"},
+                      annotation_text=label, annotation_position="top right",
+                      annotation_font={"color": "#c9d1d9", "size": 11})
+    layout = _hw_layout("Temperatura da CPU (°C)", hours)
+    layout["yaxis"].update({"title": "°C", "range": [20, top]})
+    layout["showlegend"] = False
+    fig.update_layout(**layout)
+    show_plotly(fig)
 
 
 # ------------------------------------------------------------------
@@ -319,58 +360,113 @@ def _render_speedtest(db: DatabaseManager) -> None:
         dl = latest.get("download_mbps")
         st.markdown(
             metric_card("Download", f"{dl:.1f} Mbps" if dl else "—",
-                        "Último speedtest", "⬇️", "#3fb950"),
+                        "Último speedtest", "⬇️", _DL_COLOR),
             unsafe_allow_html=True,
         )
     with col2:
         ul = latest.get("upload_mbps")
         st.markdown(
             metric_card("Upload", f"{ul:.1f} Mbps" if ul else "—",
-                        "Último speedtest", "⬆️", "#ffa657"),
+                        "Último speedtest", "⬆️", _UL_COLOR),
             unsafe_allow_html=True,
         )
     with col3:
         ping = latest.get("ping_ms")
         st.markdown(
             metric_card("Ping", f"{ping:.0f} ms" if ping else "—",
-                        "Último speedtest", "📡", "#58a6ff"),
+                        "Último speedtest", "📡", _PING_COLOR),
             unsafe_allow_html=True,
         )
 
     if len(df) >= 2:
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(
-            x=df["timestamp"], y=df["download_mbps"],
-            name="Download Mbps", mode="lines+markers",
-            line=dict(color="#3fb950", width=2),
-            fill="tozeroy", fillcolor="rgba(63,185,80,0.08)",
-        ))
-        fig.add_trace(go.Scatter(
-            x=df["timestamp"], y=df["upload_mbps"],
-            name="Upload Mbps", mode="lines+markers",
-            line=dict(color="#ffa657", width=2),
-        ))
-        fig.add_trace(go.Scatter(
-            x=df["timestamp"], y=df["ping_ms"],
-            name="Ping ms", mode="lines+markers",
-            line=dict(color="#58a6ff", width=1, dash="dot"),
-            yaxis="y2",
-        ))
+        plot_df = _speedtest_with_gaps(df)
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            _speedtest_speed_chart(plot_df)
+        with c2:
+            _speedtest_ping_chart(plot_df)
 
-        layout = plotly_dark_layout()
-        layout.update({
-            "title":  "Velocidade ISP ao longo do tempo",
-            "height": 300,
-            "xaxis":  {"gridcolor": "#1e3a5f"},
-            "yaxis":  {"title": "Mbps", "gridcolor": "#1e3a5f"},
-            "yaxis2": {
-                "title": "ms", "overlaying": "y", "side": "right",
-                "showgrid": False,
-            },
-            "legend": {"orientation": "h", "y": 1.05},
-        })
-        fig.update_layout(**layout)
-        st.plotly_chart(fig, width="stretch")
+
+# Paleta validada (skill dataviz, modo escuro, superfície #0d1117): download
+# verde-azulado × upload laranja, ΔE 12 sob protanopia (o verde #3fb950 com
+# laranja dava 6,4 — zona de risco). Upload também é tracejado + rótulo direto,
+# então a cor nunca é o único canal.
+_DL_COLOR   = "#2f9e8f"
+_UL_COLOR   = "#d97b2b"
+_PING_COLOR = "#3f8fe8"
+_SPEED_GAP  = pd.Timedelta(days=10)   # speedtest é semanal; buraco maior = sem medição
+
+
+def _speedtest_with_gaps(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Converte para horário local e insere uma linha vazia onde há buraco > 10 dias,
+    para o gráfico NÃO desenhar uma reta ligando medições separadas por semanas
+    (ex: servidor fora do ar de 22/10 a 30/11 parecia uma medição contínua).
+    """
+    d = df.copy()
+    d["ts"] = (pd.to_datetime(d["timestamp"]).dt.tz_localize("UTC")
+               .dt.tz_convert(_LOCAL_TZ).dt.tz_localize(None))
+    d = d.sort_values("ts").reset_index(drop=True)
+    rows = []
+    for i, r in d.iterrows():
+        if i and r["ts"] - d.at[i - 1, "ts"] > _SPEED_GAP:
+            rows.append({"ts": d.at[i - 1, "ts"] + (r["ts"] - d.at[i - 1, "ts"]) / 2})
+        rows.append(r.to_dict())
+    return pd.DataFrame(rows)
+
+
+def _speedtest_layout(title: str) -> dict:
+    layout = plotly_dark_layout()
+    layout.update({
+        "title":     {"text": title, "font": {"size": 13, "color": "#8b949e"}, "x": 0},
+        "height":    280,
+        "hovermode": "x unified",
+        "xaxis":     {"gridcolor": "#1c2333", "tickformat": "%d/%m", "hoverformat": "%d/%m/%Y %H:%M"},
+        "yaxis":     {"gridcolor": "#1c2333", "zerolinecolor": "#30363d", "rangemode": "tozero"},
+        "margin":    {"t": 44, "b": 30, "l": 50, "r": 70},
+        "hoverlabel": {"bgcolor": "#161b22", "bordercolor": "#30363d", "font": {"color": "#e6edf3"}},
+    })
+    return layout
+
+
+def _speedtest_speed_chart(d: pd.DataFrame) -> None:
+    fig = go.Figure()
+    for col, label, color, dash in (
+        ("download_mbps", "↓ Download", _DL_COLOR, "solid"),
+        ("upload_mbps",   "↑ Upload",   _UL_COLOR, "dash"),
+    ):
+        fig.add_trace(go.Scatter(
+            x=d["ts"], y=d[col], name=label, mode="lines+markers", connectgaps=False,
+            line={"color": color, "width": 2, "dash": dash},
+            marker={"size": 8, "color": color, "line": {"color": "#0d1117", "width": 2}},
+            hovertemplate=f"{label}: <b>%{{y:.0f}} Mbps</b><extra></extra>",
+        ))
+        last = d.dropna(subset=[col]).iloc[-1]
+        fig.add_annotation(   # rótulo direto no último ponto (texto em cor de texto)
+            x=last["ts"], y=last[col], text=f"{label} {last[col]:.0f}",
+            showarrow=False, xanchor="left", xshift=8,
+            font={"color": "#c9d1d9", "size": 11},
+        )
+    layout = _speedtest_layout("Velocidade do speedtest (Mbps) — últimos 90 dias")
+    layout["yaxis"]["title"] = "Mbps"
+    layout["legend"] = {"orientation": "h", "y": 1.12, "x": 1, "xanchor": "right",
+                        "font": {"color": "#c9d1d9", "size": 11}}
+    fig.update_layout(**layout)
+    show_plotly(fig)
+
+
+def _speedtest_ping_chart(d: pd.DataFrame) -> None:
+    fig = go.Figure(go.Scatter(
+        x=d["ts"], y=d["ping_ms"], name="Ping", mode="lines+markers", connectgaps=False,
+        line={"color": _PING_COLOR, "width": 2},
+        marker={"size": 8, "color": _PING_COLOR, "line": {"color": "#0d1117", "width": 2}},
+        hovertemplate="Ping: <b>%{y:.0f} ms</b><extra></extra>",
+    ))
+    layout = _speedtest_layout("Ping do speedtest (ms)")
+    layout["yaxis"]["title"] = "ms"
+    layout["showlegend"] = False
+    fig.update_layout(**layout)
+    show_plotly(fig)
 
 
 # ------------------------------------------------------------------
@@ -501,7 +597,7 @@ def _render_client_distribution(ap_df: pd.DataFrame) -> None:
         "legend":  {"orientation": "h", "y": 1.08},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 # ------------------------------------------------------------------
