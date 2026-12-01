@@ -3,7 +3,8 @@ Página "Qualidade WAN" — histórico horário de dashboard_stats.
 
 Fonte: tabela dashboard_stats (coletada desde 2026-11-30 via aggregated-dashboard
 v2 do UniFi OS 6.x; ver _collect_dashboard_stats_v2 em src/collector.py).
-- Latência e perda são do WAN principal (WAN1).
+- Latência e perda por hora de WAN1 e WAN2 (WAN2 desde 2026-12-01), com o nome
+  da operadora vindo dos eventos do UDM (get_wan_isp_names).
 - Tráfego por hora vem separado por WAN (WAN1 / WAN2).
 - retries_rate não é exibido: a v2 não tem histórico horário dele (fica NULL).
 
@@ -62,7 +63,15 @@ def _load(_db: DatabaseManager, hours: int) -> pd.DataFrame:
         .dt.tz_localize(None)
     )
     df["loss_pct"] = df["dropped_rate"] * 100
+    df["wan2_loss_pct"] = pd.to_numeric(df["wan2_dropped_rate"], errors="coerce") * 100
+    for c in ("wan2_latency_avg", "wan2_latency_min", "wan2_latency_max"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_isp(_db: DatabaseManager) -> dict:
+    return _db.get_wan_isp_names()
 
 
 def _loss_color(pct: float | None) -> str:
@@ -95,76 +104,87 @@ def _base_layout(title: str, height: int = 260) -> dict:
 
 # ── KPIs ──────────────────────────────────────────────────────────────────────
 
-def _render_kpis(df: pd.DataFrame) -> None:
-    lat_avg  = df["latency_avg"].mean()
-    lat_max  = df["latency_max"].max()
-    loss_avg = df["loss_pct"].mean()
-    bad_hrs  = int((df["loss_pct"] >= LOSS_WARN_PCT).sum())
-    w1_total = df["wan_rx_bytes"].sum() + df["wan_tx_bytes"].sum()
-    w2_total = df["wan2_rx_bytes"].sum() + df["wan2_tx_bytes"].sum()
+# (prefixo das colunas, rótulo-padrão, cor). WAN2 ganhou latência/perda por
+# hora em 2026-12-01 — antes a página só mostrava a WAN1.
+_LINKS = (("", "WAN1", WAN1_COLOR, "WAN"), ("wan2_", "WAN2", WAN2_COLOR, "WAN2"))
 
+
+def _label(base: str, iface: str, isp: dict) -> str:
+    name = isp.get(iface)
+    return f"{base} · {name}" if name else base
+
+
+def _render_kpis(df: pd.DataFrame, isp: dict) -> None:
     def _ms(v) -> str:
         return "—" if pd.isna(v) else f"{v:.0f} ms"
 
-    cols = st.columns(5)
-    cards = [
-        ("Latência média WAN1", _ms(lat_avg), f"pico {_ms(lat_max)}", "⏱️",
-         latency_color(None if pd.isna(lat_avg) else lat_avg)),
-        ("Perda média WAN1", "—" if pd.isna(loss_avg) else f"{loss_avg:.2f}%",
-         f"atenção ≥{LOSS_WARN_PCT:.0f}% · crítico ≥{LOSS_CRIT_PCT:.0f}%", "📉",
-         _loss_color(loss_avg)),
-        ("Horas com perda", f"{bad_hrs} de {len(df)}", f"perda ≥{LOSS_WARN_PCT:.0f}% na hora",
-         "⚠️", WARN_COLOR if bad_hrs else GOOD_COLOR),
-        ("Tráfego WAN1", fmt_bytes(w1_total), "download + upload", "🌐", WAN1_COLOR),
-        ("Tráfego WAN2", fmt_bytes(w2_total), "download + upload", "🌐", WAN2_COLOR),
-    ]
+    cards = []
+    for pre, base, color, iface in _LINKS:
+        lbl  = _label(base, iface, isp)
+        lat  = df[f"{pre}latency_avg"]
+        loss = df[f"{pre}loss_pct"]
+        bad  = int((loss >= LOSS_WARN_PCT).sum())
+        n    = int(loss.notna().sum())
+        lat_avg, loss_avg = lat.mean(), loss.mean()
+        cards.append((f"Latência {lbl}", _ms(lat_avg), f"pico {_ms(df[f'{pre}latency_max'].max())}",
+                      "⏱️", latency_color(None if pd.isna(lat_avg) else lat_avg)))
+        cards.append((f"Perda {lbl}", "—" if pd.isna(loss_avg) else f"{loss_avg:.2f}%",
+                      f"{bad} de {n} horas com perda ≥{LOSS_WARN_PCT:.0f}%" if n else "sem dados",
+                      "📉", _loss_color(loss_avg)))
+    cols = st.columns(len(cards))
     for col, (title, value, sub, icon, color) in zip(cols, cards):
         col.markdown(metric_card(title, value, sub, icon, color), unsafe_allow_html=True)
 
 
 # ── Gráficos ──────────────────────────────────────────────────────────────────
 
-def _render_latency(df: pd.DataFrame) -> None:
-    d = df.dropna(subset=["latency_avg"])
-    if d.empty:
+def _render_latency(df: pd.DataFrame, isp: dict) -> None:
+    fig = go.Figure()
+    any_data = False
+    for pre, base, color, iface in _LINKS:
+        d = df.dropna(subset=[f"{pre}latency_avg"])
+        if d.empty:
+            continue
+        any_data = True
+        lbl = _label(base, iface, isp)
+        fig.add_trace(go.Scatter(
+            x=d["ts"], y=d[f"{pre}latency_avg"], mode="lines+markers", name=lbl,
+            line={"color": color, "width": 2},
+            marker={"size": 6, "color": color, "line": {"color": "#0d1117", "width": 1.5}},
+            customdata=d[[f"{pre}latency_min", f"{pre}latency_max"]].to_numpy(),
+            hovertemplate=(f"{lbl}: <b>%{{y:.1f}} ms</b> "
+                           "(mín %{customdata[0]:.0f} · máx %{customdata[1]:.0f})<extra></extra>"),
+        ))
+    if not any_data:
         st.info("Sem dados de latência no período.")
         return
-    fig = go.Figure()
-    # Faixa mín–máx (contexto, recessiva) + média (marca principal, 2px)
-    fig.add_trace(go.Scatter(
-        x=d["ts"], y=d["latency_max"], mode="lines", line={"width": 0},
-        hoverinfo="skip", showlegend=False,
-    ))
-    fig.add_trace(go.Scatter(
-        x=d["ts"], y=d["latency_min"], mode="lines", line={"width": 0},
-        fill="tonexty", fillcolor="rgba(63,143,232,0.16)",
-        customdata=d[["latency_max"]].to_numpy(),
-        hovertemplate="Faixa: %{y:.0f}–%{customdata[0]:.0f} ms<extra></extra>",
-    ))
-    fig.add_trace(go.Scatter(
-        x=d["ts"], y=d["latency_avg"], mode="lines+markers",
-        line={"color": WAN1_COLOR, "width": 2},
-        marker={"size": 8, "color": WAN1_COLOR, "line": {"color": "#0d1117", "width": 2}},
-        hovertemplate="Média: <b>%{y:.1f} ms</b><extra></extra>",
-    ))
-    layout = _base_layout("Latência WAN1 por hora — média (linha) e faixa mín–máx (sombra), ms")
+    layout = _base_layout("Latência média por hora, ms (passe o mouse para ver mín–máx)")
     layout["yaxis"].update({"title": "ms", "rangemode": "tozero"})
     layout["xaxis"]["hoverformat"] = "%d/%m %H:00"
+    layout.update({"showlegend": True, "legend": {"orientation": "h", "y": 1.13, "x": 1,
+                   "xanchor": "right", "font": {"color": "#c9d1d9", "size": 11}}})
     fig.update_layout(**layout)
     show_plotly(fig)
 
 
-def _render_loss(df: pd.DataFrame) -> None:
-    d = df.dropna(subset=["loss_pct"])
-    if d.empty:
+def _render_loss(df: pd.DataFrame, isp: dict) -> None:
+    fig = go.Figure()
+    y_max = 0.0
+    for pre, base, color, iface in _LINKS:
+        d = df.dropna(subset=[f"{pre}loss_pct"])
+        if d.empty:
+            continue
+        y_max = max(y_max, float(d[f"{pre}loss_pct"].max()))
+        lbl = _label(base, iface, isp)
+        fig.add_trace(go.Bar(
+            x=d["ts"], y=d[f"{pre}loss_pct"], name=lbl,
+            marker={"color": color, "cornerradius": 3},
+            hovertemplate=f"{lbl}: <b>%{{y:.2f}}%</b><extra></extra>",
+        ))
+    if not fig.data:
         st.info("Sem dados de perda de pacotes no período.")
         return
-    fig = go.Figure(go.Bar(
-        x=d["ts"], y=d["loss_pct"],
-        marker={"color": WAN1_COLOR, "cornerradius": 4},
-        hovertemplate="Perda: <b>%{y:.2f}%</b><extra></extra>",
-    ))
-    y_top = max(float(d["loss_pct"].max()) * 1.15, LOSS_WARN_PCT * 1.4)
+    y_top = max(y_max * 1.15, LOSS_WARN_PCT * 1.4)
     for level, color, label in (
         (LOSS_WARN_PCT, WARN_COLOR, f"⚠ atenção {LOSS_WARN_PCT:.0f}%"),
         (LOSS_CRIT_PCT, CRIT_COLOR, f"✖ crítico {LOSS_CRIT_PCT:.0f}%"),
@@ -175,10 +195,12 @@ def _render_loss(df: pd.DataFrame) -> None:
                 annotation_text=label, annotation_position="top right",
                 annotation_font={"color": "#c9d1d9", "size": 11},
             )
-    layout = _base_layout("Perda de pacotes WAN1 por hora, %")
+    layout = _base_layout("Perda de pacotes média por hora, %")
     layout["yaxis"].update({"title": "%", "range": [0, y_top]})
     layout["xaxis"]["hoverformat"] = "%d/%m %H:00"
-    layout["bargap"] = 0.3
+    layout.update({"barmode": "group", "bargap": 0.25, "showlegend": True,
+                   "legend": {"orientation": "h", "y": 1.13, "x": 1, "xanchor": "right",
+                              "font": {"color": "#c9d1d9", "size": 11}}})
     fig.update_layout(**layout)
     show_plotly(fig)
 
@@ -250,10 +272,10 @@ def _mirror_ticks(up_max: float, down_max: float) -> tuple[list[float], list[str
 def _render_table(df: pd.DataFrame) -> None:
     table = pd.DataFrame({
         "Hora":              df["ts"].dt.strftime("%d/%m/%Y %H:00"),
-        "Latência média (ms)": df["latency_avg"].round(1),
-        "Latência mín (ms)": df["latency_min"],
-        "Latência máx (ms)": df["latency_max"],
-        "Perda (%)":         df["loss_pct"].round(2),
+        "WAN1 latência (ms)": df["latency_avg"].round(1),
+        "WAN1 perda (%)":    df["loss_pct"].round(2),
+        "WAN2 latência (ms)": df["wan2_latency_avg"].round(1),
+        "WAN2 perda (%)":    df["wan2_loss_pct"].round(2),
         "WAN1 download":     df["wan_rx_bytes"].map(fmt_bytes),
         "WAN1 upload":       df["wan_tx_bytes"].map(fmt_bytes),
         "WAN2 download":     df["wan2_rx_bytes"].map(fmt_bytes),
@@ -378,15 +400,19 @@ def render(db: DatabaseManager) -> None:
         st.caption(f"Histórico disponível desde {first:%d/%m/%Y %H:00}. "
                    "O período escolhido será preenchido conforme a coleta avança.")
 
-    _render_kpis(df)
-    _render_latency(df)
-    _render_loss(df)
+    isp = _load_isp(db)
+    _render_kpis(df, isp)
+    _render_latency(df, isp)
+    _render_loss(df, isp)
+    if df["wan2_loss_pct"].notna().sum() < len(df):
+        st.caption("A latência e a perda por hora da WAN2 começaram a ser gravadas em "
+                   "01/12/2026 (com as 24h anteriores preenchidas); antes disso só a WAN1.")
 
     c1, c2 = st.columns(2)
     with c1:
-        _render_wan_traffic(df, "wan", "WAN1", WAN1_COLOR)
+        _render_wan_traffic(df, "wan", _label("WAN1", "WAN", isp), WAN1_COLOR)
     with c2:
-        _render_wan_traffic(df, "wan2", "WAN2", WAN2_COLOR)
+        _render_wan_traffic(df, "wan2", _label("WAN2", "WAN2", isp), WAN2_COLOR)
 
     _render_table(df)
     _render_link_stability(db)

@@ -108,6 +108,13 @@ class DatabaseManager:
             # (achado de 2026-09-04: WAN2/Alares mostrou 93,5% de disponibilidade real com status='ok',
             # sinal de qualidade que não existia na tabela até aqui).
             "ALTER TABLE wan_status ADD COLUMN availability FLOAT",
+            # v12 — perda de pacotes (%) por WAN, última janela de 5 min do aggregated-dashboard
+            "ALTER TABLE wan_status ADD COLUMN packet_loss_pct FLOAT",
+            # v13 — latência/perda por hora também da WAN2 (dashboard_stats)
+            "ALTER TABLE dashboard_stats ADD COLUMN wan2_latency_avg FLOAT",
+            "ALTER TABLE dashboard_stats ADD COLUMN wan2_latency_min FLOAT",
+            "ALTER TABLE dashboard_stats ADD COLUMN wan2_latency_max FLOAT",
+            "ALTER TABLE dashboard_stats ADD COLUMN wan2_dropped_rate FLOAT",
         ]
         with self._engine.connect() as conn:
             for sql in migrations:
@@ -166,6 +173,7 @@ class DatabaseManager:
                 tx_bytes     = data.get("tx_bytes"),
                 wan_ip       = data.get("wan_ip"),
                 availability = data.get("availability"),
+                packet_loss_pct = data.get("packet_loss_pct"),
                 timestamp    = data.get("timestamp", datetime.utcnow()),
             )
             sess.add(rec)
@@ -950,6 +958,7 @@ class DatabaseManager:
             "rx_bytes":     r.rx_bytes,
             "tx_bytes":     r.tx_bytes,
             "availability": r.availability,
+            "packet_loss_pct": r.packet_loss_pct,
             "timestamp":    r.timestamp,
         } for r in rows])
 
@@ -1967,6 +1976,11 @@ class DatabaseManager:
             )
         if not rows:
             return pd.DataFrame()
+        # Só túneis vistos na coleta mais recente: um túnel renomeado/removido no
+        # UDM (ALARES-DC → Brisanet-DC, 2026-12-01) ficava listado para sempre com
+        # a última leitura velha, duplicando o card e o alerta.
+        newest = max(r.timestamp for r in rows)
+        rows = [r for r in rows if (newest - r.timestamp).total_seconds() <= 600]
         return pd.DataFrame([{
             "tunnel_name": r.tunnel_name,
             "status":      r.status,
@@ -2094,7 +2108,8 @@ class DatabaseManager:
                 notify_alert(source_key, r0.severity, r0.category, r0.title, r0.message,
                              resolved=True, entity_label=r0.entity_label)
 
-    def resolve_stale_alerts_by_prefix(self, prefix: str, active_keys: set) -> None:
+    def resolve_stale_alerts_by_prefix(self, prefix: str, active_keys: set,
+                                       notify: bool = True) -> None:
         """
         Resolve alertas ativos cujo source_key começa com `prefix` mas não está em
         `active_keys` — sincroniza um conjunto de alertas por-entidade (ex: um alerta
@@ -2115,8 +2130,9 @@ class DatabaseManager:
                 sess.commit()
                 for r in stale:
                     logger.info("✅ Alerta resolvido: {}", r.source_key)
-                    notify_alert(r.source_key, r.severity, r.category, r.title, r.message,
-                                 resolved=True, entity_label=r.entity_label)
+                    if notify:
+                        notify_alert(r.source_key, r.severity, r.category, r.title, r.message,
+                                     resolved=True, entity_label=r.entity_label)
 
     def get_active_alerts(self) -> pd.DataFrame:
         """All currently active (unresolved) alerts, newest first."""
@@ -2672,12 +2688,22 @@ class DatabaseManager:
     # ------------------------------------------------------------------
 
     def insert_dashboard_stat(self, data: Dict[str, Any]) -> bool:
-        """Insert one hourly bucket from /stat/dashboard; skip if timestamp already exists."""
+        """Insert one hourly bucket; if the hour already exists, only fill WAN2
+        quality columns that are still NULL (backfill), never overwrite."""
         ts = data.get("timestamp")
         if ts is None:
             return False
+        w2_cols = ("wan2_latency_avg", "wan2_latency_min", "wan2_latency_max", "wan2_dropped_rate")
         with self._session() as sess:
-            if sess.query(DashboardStat).filter_by(timestamp=ts).first():
+            existing = sess.query(DashboardStat).filter_by(timestamp=ts).first()
+            if existing:
+                changed = False
+                for c in w2_cols:
+                    if getattr(existing, c) is None and data.get(c) is not None:
+                        setattr(existing, c, data[c])
+                        changed = True
+                if changed:
+                    sess.commit()
                 return False
             sess.add(DashboardStat(
                 timestamp     = ts,
@@ -2690,6 +2716,7 @@ class DatabaseManager:
                 latency_max   = data.get("latency_max"),
                 dropped_rate  = data.get("dropped_rate"),
                 retries_rate  = data.get("retries_rate"),
+                **{c: data.get(c) for c in w2_cols},
             ))
             sess.commit()
             return True
@@ -2717,7 +2744,31 @@ class DatabaseManager:
             "latency_max":   r.latency_max,
             "dropped_rate":  r.dropped_rate,
             "retries_rate":  r.retries_rate,
+            "wan2_latency_avg":  r.wan2_latency_avg,
+            "wan2_latency_min":  r.wan2_latency_min,
+            "wan2_latency_max":  r.wan2_latency_max,
+            "wan2_dropped_rate": r.wan2_dropped_rate,
         } for r in rows])
+
+    def get_wan_isp_names(self) -> Dict[str, str]:
+        """Operadora atual de cada interface ("WAN"/"WAN2"), pelo evento mais recente
+        do UDM que trouxe ISP_NAME. Nada fixo no código: trocou a operadora, o nome
+        segue o que o UDM informa."""
+        iface = {"WAN1": "WAN", "WAN": "WAN", "WAN2": "WAN2"}
+        out: Dict[str, str] = {}
+        with self._session() as sess:
+            rows = (
+                sess.query(WanEvent.wan_id, WanEvent.isp_name)
+                .filter(WanEvent.isp_name.isnot(None), WanEvent.isp_name != "")
+                .order_by(WanEvent.timestamp.desc())
+                .limit(500)
+                .all()
+            )
+        for wan_id, isp in rows:
+            k = iface.get((wan_id or "").upper())
+            if k and k not in out:
+                out[k] = isp
+        return out
 
     # ------------------------------------------------------------------
     # Agent Insights

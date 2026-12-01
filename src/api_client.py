@@ -893,6 +893,30 @@ class UniFiAPIClient:
         )
         return events if isinstance(events, list) else []
 
+    def get_vpn_connections(self) -> Optional[List[Dict]]:
+        """
+        Estado REAL dos túneis site-to-site, como a tela de VPN do UniFi mostra.
+
+        Endpoint (NÃO-OFICIAL, v2): GET /proxy/network/v2/api/site/{site}/vpn/connections
+        Resposta: {"connections": [{"network_id", "status": CONNECTED|DISCONNECTED,
+                   "remote_ip", "assoc_time" (epoch s, só quando conectado), "type"}]}
+        `network_id` == `_id` da rede em /rest/networkconf (ver get_site_vpn_networks).
+        Confirmado ao vivo em 2026-12-01 (Network 10.x / UDM-Pro 5.0.16).
+        Retorna None se o endpoint não existir/falhar (cai nas heurísticas).
+        """
+        result = self._request_v2("/vpn/connections")
+        if isinstance(result, dict):
+            conns = result.get("connections")
+            return conns if isinstance(conns, list) else None
+        return result if isinstance(result, list) else None
+
+    def get_site_vpn_networks(self) -> List[Dict]:
+        """Redes site-to-site configuradas (purpose=site-vpn) — nome, WAN e peer de cada túnel."""
+        result = self._request("GET", "/rest/networkconf")
+        if not isinstance(result, list):
+            return []
+        return [n for n in result if n.get("purpose") == "site-vpn"]
+
     def get_vpn_servers(self) -> List[Dict]:
         """
         Servidores VPN configurados (OpenVPN, WireGuard).

@@ -228,13 +228,13 @@ def generate_executive_report() -> str:
             run.bold = True
     _table_row(tbl2, ["Gateway/Firewall", dev[1] if dev else "UDMPRO", "Roteador, Firewall, VPN", dev[4] if dev and len(dev) > 4 else "192.168.15.51"])
     _table_row(tbl2, ["Link WAN Principal", "ISP VIVO", "Acesso Internet", wan_rows.get("WAN", [None]*5)[4] or "192.168.15.51"])
-    _table_row(tbl2, ["Link WAN Secundário", "ISP ALARES", "Redundância/Failover", wan_rows.get("WAN2", [None]*5)[4] or "192.168.1.96"])
+    _table_row(tbl2, ["Link WAN Secundário", "ISP Brisanet", "Redundância/Failover", wan_rows.get("WAN2", [None]*5)[4] or "192.168.1.96"])
     _table_row(tbl2, ["VPN 1", "VIVO-DC", "Túnel IPSec site-to-site", "—"])
     _table_row(tbl2, ["VPN 2", "ALARES-DC", "Túnel IPSec site-to-site", "—"])
 
     _heading(doc, "Topologia de Rede", level=2)
     doc.add_paragraph(
-        "Internet (VIVO + ALARES)\n"
+        "Internet (VIVO + Brisanet)\n"
         "       │\n"
         "  ┌────┴────┐\n"
         "  │ UDM-Pro  │  — Firewall, DHCP, IPS/IDS, VPN\n"
@@ -245,7 +245,7 @@ def generate_executive_report() -> str:
         "  └─────────────────┘\n"
         "       │\n"
         "  [VPN VIVO-DC] ──── Data Center Externo (VIVO)\n"
-        "  [VPN ALARES-DC] ── Data Center Externo (ALARES)"
+        "  [VPN ALARES-DC] ── Data Center Externo (via Brisanet)"
     ).style = "No Spacing"
     doc.paragraphs[-1].runs[0].font.name = "Courier New"
     doc.paragraphs[-1].runs[0].font.size = Pt(9)
@@ -285,7 +285,7 @@ def generate_executive_report() -> str:
         _set_cell_bg(tbl4.rows[0].cells[i], "BDD7EE")
     _table_row(tbl4, ["Gateway UDM-Pro",    fmt_uptime(gw_uptime_sec),   "🟢 Normal",  "99,9%"])
     _table_row(tbl4, ["Link WAN (VIVO)",    fmt_uptime(wan_uptime_sec),  "🟢 Online",  "99,9%"])
-    _table_row(tbl4, ["Link WAN2 (ALARES)", fmt_uptime(wan2_uptime_sec), "🟢 Online",  "99,9%"])
+    _table_row(tbl4, ["Link WAN2 (Brisanet)", fmt_uptime(wan2_uptime_sec), "🟢 Online",  "99,9%"])
     for tname, trow in vpn_rows.items():
         status_str = "🟢 Conectado" if trow[1] == "running" else "🔴 Desconectado"
         _table_row(tbl4, [f"VPN {tname}", fmt_uptime(trow[2]) if trow[2] else "Est.", status_str, "99,5%"])
@@ -349,7 +349,7 @@ def generate_executive_report() -> str:
     _table_row(tbl6, ["Consumo WAN — Upload (mês)", fmt_bytes(tx_bytes), f"Total TX — dia {now.day}/{now.strftime('%m')}"])
     _table_row(tbl6, ["Consumo total (RX+TX)", fmt_bytes(rx_bytes + tx_bytes), "Soma do mês"])
     _table_row(tbl6, ["Latência WAN (VIVO)", f"{wan_rows.get('WAN', [None,None,9])[2]:.0f} ms" if wan_rows.get("WAN") and wan_rows["WAN"][2] else "—", "< 20ms = Excelente"])
-    _table_row(tbl6, ["Latência WAN2 (ALARES)", f"{wan_rows.get('WAN2', [None,None,10])[2]:.0f} ms" if wan_rows.get("WAN2") and wan_rows["WAN2"][2] else "—", "< 20ms = Excelente"])
+    _table_row(tbl6, ["Latência WAN2 (Brisanet)", f"{wan_rows.get('WAN2', [None,None,10])[2]:.0f} ms" if wan_rows.get("WAN2") and wan_rows["WAN2"][2] else "—", "< 20ms = Excelente"])
     if sp:
         _table_row(tbl6, ["Speedtest Download", f"{sp[0]:.0f} Mbps", "Último teste"])
         _table_row(tbl6, ["Speedtest Upload", f"{sp[1]:.0f} Mbps", "Último teste"])
@@ -425,7 +425,7 @@ def generate_executive_report() -> str:
         ("MÉDIA", "Adicionar campo is_online em clientes",
          "A presença de dispositivos online é inferida por last_seen. Adicionar campo dedicado melhora precisão."),
         ("BAIXA", "Configurar alerta de uptime WAN2",
-         "WAN2 apresenta uptime baixo (~2h). Verificar se houve reconexão recente ou instabilidade no link ALARES."),
+         "WAN2 apresenta uptime baixo (~2h). Verificar se houve reconexão recente ou instabilidade no link Brisanet."),
         ("BAIXA", "Documentar procedimento de backup do banco",
          "Criar script de backup diário do SQLite para garantir recuperação em caso de falha."),
     ]
@@ -447,7 +447,7 @@ def generate_executive_report() -> str:
 
     termos = [
         ("UDM-Pro", "UniFi Dream Machine Pro — equipamento gateway da Ubiquiti que funciona como roteador, firewall, controlador Wi-Fi e VPN concentrador em um único dispositivo."),
-        ("WAN", "Wide Area Network — interface de saída para a Internet. WAN = link principal (VIVO), WAN2 = link secundário (ALARES)."),
+        ("WAN", "Wide Area Network — interface de saída para a Internet. WAN = link principal (VIVO), WAN2 = link secundário (Brisanet)."),
         ("VPN IPSec", "Virtual Private Network com protocolo IPSec — túnel criptografado site-to-site que conecta a sede ao data center remoto de forma segura."),
         ("DPI", "Deep Packet Inspection — análise de tráfego em nível de aplicação, identificando qual aplicativo ou serviço está gerando cada fluxo de dados."),
         ("IPS/IDS", "Intrusion Prevention/Detection System — sistema de detecção e prevenção de intrusões que analisa o tráfego em busca de padrões maliciosos."),

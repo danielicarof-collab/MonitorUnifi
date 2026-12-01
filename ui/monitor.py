@@ -278,6 +278,7 @@ def _section(label: str, accent: str = None) -> None:
 def _wan(db: DatabaseManager) -> None:
     wan_df    = db.get_latest_wan_status()
     baselines = db.get_wan_latency_baseline()
+    isp_names = db.get_wan_isp_names()
 
     _section("WAN LINKS", C["blue"])
 
@@ -292,7 +293,17 @@ def _wan(db: DatabaseManager) -> None:
         bg     = f"rgba(46,160,67,0.05)" if is_ok else f"rgba(218,54,51,0.05)"
         iface_raw = row.get("interface","WAN")
         iface  = _esc(iface_raw)
+        isp    = isp_names.get(iface_raw)
+        isp_html = (f' <span style="color:{C["text2"]}; font-weight:500;">· {_esc(isp)}</span>'
+                    if isp else "")
         ip     = _esc(row.get("wan_ip") or "—")
+        # Perda medida pelo UDM na última janela de 5 min fechada (mesmos limiares
+        # do alerta wan:loss — 1% atenção visual, 5% janela ruim).
+        loss   = row.get("packet_loss_pct")
+        loss_v = float(loss) if loss is not None and loss == loss else None
+        loss_str = "—" if loss_v is None else f"{loss_v:.1f}"
+        loss_color = (C["text3"] if loss_v is None else C["red2"] if loss_v >= 5
+                      else C["amber2"] if loss_v >= 1 else C["green2"])
         lat    = row.get("latency_ms")
         lat_v  = float(lat) if lat and lat == lat else None
         lat_str= f"{int(lat_v)}" if lat_v else "—"
@@ -345,7 +356,7 @@ def _wan(db: DatabaseManager) -> None:
   <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:12px;">
     <div>
       <div style="color:{C['text']}; font-size:16px; font-weight:700; letter-spacing:-0.01em;
-           font-family:'JetBrains Mono',monospace;">{iface}</div>
+           font-family:'JetBrains Mono',monospace;">{iface}{isp_html}</div>
       <div style="color:{color}; font-size:11px; font-weight:700; text-transform:uppercase;
            letter-spacing:0.14em; margin-top:2px;">{'● ONLINE' if is_ok else '✕ OFFLINE'}</div>
     </div>
@@ -359,7 +370,7 @@ def _wan(db: DatabaseManager) -> None:
 
   {spark_html}
 
-  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-bottom:10px;">
+  <div style="display:grid; grid-template-columns:1fr 1fr 1fr 1fr; gap:6px; margin-bottom:10px;">
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
       <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">LATENCY</div>
@@ -367,6 +378,14 @@ def _wan(db: DatabaseManager) -> None:
            font-family:'JetBrains Mono',monospace; line-height:1;">{lat_str}<span style="font-size:12px; font-weight:400;"> ms</span></div>
       <div style="color:{lat_color}; font-size:10px; margin-top:2px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{lat_tag}</div>
+    </div>
+    <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
+           margin-bottom:3px; font-family:'JetBrains Mono',monospace;">LOSS</div>
+      <div style="color:{loss_color}; font-size:18px; font-weight:700;
+           font-family:'JetBrains Mono',monospace; line-height:1;">{loss_str}<span style="font-size:12px; font-weight:400;"> %</span></div>
+      <div style="color:{C['text3']}; font-size:10px; margin-top:2px;
+           font-family:'JetBrains Mono',monospace;">últimos 5 min</div>
     </div>
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
       <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;

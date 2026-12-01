@@ -234,6 +234,13 @@ class DataCollector:
                     device_wan[label] = wan_data
 
         saved_ifaces: set = set()
+        try:
+            loss_by_iface = {
+                k: v["windows"][-1][1] for k, v in self._wan_loss_windows().items() if v["windows"]
+            }
+        except Exception as exc:
+            logger.warning("Perda de pacotes por WAN indisponível: {}", exc)
+            loss_by_iface = {}
 
         # ── Processar cada interface WAN ───────────────────────────────────
         for iface_label in ("WAN", "WAN2"):
@@ -314,6 +321,7 @@ class DataCollector:
                 "tx_bytes":     sub_data.get("tx_bytes-r") or dev_wan.get("tx_bytes-r"),
                 "wan_ip":       wan_ip,
                 "availability": availability,
+                "packet_loss_pct": loss_by_iface.get(iface_label),
                 "timestamp": ts,
             })
             saved_ifaces.add(iface_label)
@@ -1557,6 +1565,45 @@ class DataCollector:
         daily = self._api.get_gateway_report("daily", start_ts=daily_start_ms, end_ts=end_ms)
         _parse_buckets(daily, "daily")
 
+    def _agg_dashboard(self) -> Optional[Dict[str, Any]]:
+        """aggregated-dashboard (24h), cacheado por 50s: uma chamada por ciclo serve
+        status WAN (perda), throughput, dashboard_stats e o alerta de perda."""
+        now = time.time()
+        cache = getattr(self, "_agg_dash_cache", None)
+        if cache and now - cache[0] < 50:
+            return cache[1]
+        dash = self._api.get_aggregated_dashboard(history_seconds=86400)
+        self._agg_dash_cache = (now, dash)
+        return dash
+
+    def _wan_loss_windows(self) -> Dict[str, Dict[str, Any]]:
+        """
+        Perda de pacotes por WAN, medida pelo próprio UDM em janelas de 5 min.
+        Retorna {"WAN"/"WAN2": {"isp": str|None, "windows": [(epoch_s, loss_pct), ...]}}
+        só com janelas FECHADAS, em ordem cronológica. A janela em andamento é
+        descartada: parcial, distorce (ex.: 12% com 3 min de dados, 2026-12-01).
+        """
+        dash = self._agg_dashboard() or {}
+        wa = dash.get("wan_activity") or {}
+        isp_by_group = {
+            g.get("name"): ", ".join(g.get("isp_name") or []) or None
+            for g in (wa.get("network_groups") or []) if isinstance(g, dict)
+        }
+        now = time.time()
+        out: Dict[str, Dict[str, Any]] = {}
+        for gname, grp in (wa.get("activity_by_network_group") or {}).items():
+            wins = []
+            for b in (grp or {}).get("history") or []:
+                if b.get("timestamp") is None or b.get("avg_packet_loss_pct") is None:
+                    continue
+                t = int(b["timestamp"])
+                t = t // 1000 if t > 1_000_000_000_000 else t
+                if t + 300 <= now:
+                    wins.append((t, float(b["avg_packet_loss_pct"])))
+            wins.sort()
+            out[gname] = {"isp": isp_by_group.get(gname), "windows": wins}
+        return out
+
     def _wan_activity_hourly(self) -> Dict[int, Dict[str, Dict[str, Any]]]:
         """
         Agrega aggregated-dashboard → wan_activity (buckets de 5min, ~24h) em horas
@@ -1568,13 +1615,7 @@ class DataCollector:
         para servir throughput e dashboard_stats com uma única chamada por ciclo.
         """
         H = 3600
-        now = time.time()
-        cache = getattr(self, "_agg_dash_cache", None)
-        if cache and now - cache[0] < 50:
-            dash = cache[1]
-        else:
-            dash = self._api.get_aggregated_dashboard(history_seconds=86400)
-            self._agg_dash_cache = (now, dash)
+        dash = self._agg_dashboard()
         groups = (((dash or {}).get("wan_activity") or {}).get("activity_by_network_group") or {})
 
         def _sec(v: Any) -> int:
@@ -1644,6 +1685,8 @@ class DataCollector:
             w1, w2 = grps.get("WAN") or {}, grps.get("WAN2") or {}
             lat = w1.get("lat_avgs") or []
             loss = w1.get("loss_pcts") or []
+            lat2 = w2.get("lat_avgs") or []
+            loss2 = w2.get("loss_pcts") or []
             if self._db.insert_dashboard_stat({
                 "timestamp":     datetime.utcfromtimestamp(h),
                 "wan_rx_bytes":  int(w1.get("rx") or 0),
@@ -1655,6 +1698,10 @@ class DataCollector:
                 "latency_max":   w1.get("lat_max"),
                 "dropped_rate":  round(sum(loss) / len(loss) / 100, 4) if loss else None,
                 "retries_rate":  None,
+                "wan2_latency_avg":  round(sum(lat2) / len(lat2), 1) if lat2 else None,
+                "wan2_latency_min":  w2.get("lat_min"),
+                "wan2_latency_max":  w2.get("lat_max"),
+                "wan2_dropped_rate": round(sum(loss2) / len(loss2) / 100, 4) if loss2 else None,
             }):
                 inserted += 1
         if inserted:
@@ -1830,10 +1877,52 @@ class DataCollector:
                 len(integ_tunnels),
             )
 
+        # ── 2b. Estado REAL dos túneis — v2 /vpn/connections ─────────────
+        # Fonte autoritativa (a mesma da tela de VPN do UniFi). Antes dela o
+        # status era DEDUZIDO (idade de evento no syslog / WAN do túnel ok) e
+        # marcava ALARES-DC como "running" com o túnel DISCONNECTED — bug
+        # corrigido em 2026-12-01. As heurísticas abaixo ficam só de fallback.
+        got_real_conn = False
+        if integ_tunnels is None:
+            conns = self._api.get_vpn_connections()
+            if conns:
+                nets = self._api.get_site_vpn_networks()
+                if nets:
+                    self._vpn_net_map = {
+                        n["_id"]: {"name": n.get("name"), "peer": n.get("ipsec_peer_ip")}
+                        for n in nets if n.get("_id")
+                    }
+                net_map: Dict[str, Dict] = getattr(self, "_vpn_net_map", {}) or {}
+                now_s = int(time.time())
+                for c in conns:
+                    meta = net_map.get(c.get("network_id") or "", {})
+                    up = str(c.get("status") or "").upper() == "CONNECTED"
+                    assoc = c.get("assoc_time")
+                    try:
+                        uptime_c: Optional[int] = (
+                            max(0, now_s - int(assoc)) if up and assoc else None
+                        )
+                    except (TypeError, ValueError):
+                        uptime_c = None
+                    records.append({
+                        "tunnel_name": meta.get("name") or c.get("network_id") or "VPN Tunnel",
+                        "status":      "running" if up else "down",
+                        "remote_ip":   c.get("remote_ip") or meta.get("peer"),
+                        "uptime":      uptime_c,
+                        "source":      "vpn_connections",
+                    })
+                got_real_conn = True
+                logger.info(
+                    "VPN: {}/{} túneis conectados via v2 /vpn/connections (estado real)",
+                    sum(1 for r in records if r.get("source") == "vpn_connections"
+                        and r["status"] == "running"),
+                    len(conns),
+                )
+
         # ── 3. Túneis site-to-site — legado (/stat/ipsecvpn) ──────────────
         # Só consulta se a Integrations API não retornou dados (firmware antigo)
         got_legacy_s2s = False
-        if integ_tunnels is None:
+        if integ_tunnels is None and not got_real_conn:
             s2s_list = self._api.get_site_to_site_vpn()
             for t in s2s_list:
                 raw_status = str(t.get("status") or "").upper()
@@ -1881,7 +1970,7 @@ class DataCollector:
         # de reconexão são purgados rapidamente → não refletem estado ATUAL.
         # Por isso usamos o syslog apenas para descobrir nomes/IPs dos túneis
         # e o /stat/health para confirmar o estado operacional corrente.
-        if integ_tunnels is None and not got_legacy_s2s:
+        if integ_tunnels is None and not got_legacy_s2s and not got_real_conn:
             import time as _time
 
             # Status real do WAN (coletado neste mesmo ciclo, antes da VPN) — usado
@@ -2186,6 +2275,7 @@ class DataCollector:
             self._check_security_alerts,
             self._check_performance_alerts,
             self._check_packet_loss_alerts,
+            self._check_wan_loss_alerts,
             self._check_collector_health,
         ):
             try:
@@ -2245,6 +2335,11 @@ class DataCollector:
         vpn_df = self._db.get_vpn_status()
         if vpn_df.empty:
             return
+        # Túnel que sumiu do UDM (renomeado/removido): fecha o alerta dele em
+        # silêncio — "RESOLVIDO" no Telegram seria falso, o túnel não voltou.
+        self._db.resolve_stale_alerts_by_prefix(
+            "vpn:", {f"vpn:{n}" for n in vpn_df["tunnel_name"].dropna()}, notify=False,
+        )
         for _, row in vpn_df.iterrows():
             name       = row.get("tunnel_name") or "VPN"
             is_running = str(row.get("status", "")).lower() == "running"
@@ -2651,6 +2746,69 @@ class DataCollector:
                 )
             else:
                 self._db.resolve_alert(key)
+
+    # Perda de pacotes no LINK (por WAN), janelas de 5 min fechadas do UDM.
+    # Abre olhando os últimos 30 min (6 janelas); fecha só após 1h limpa (12).
+    # Replay das 24h reais da Brisanet (2026-12-01): fechar com 30 min limpos
+    # dava 14-18 mensagens/dia (abre/fecha); com 1h limpa, 5 — um por episódio.
+    _LOSS_WINDOWS        = 6     # 30 min
+    _LOSS_CLEAR_WINDOWS  = 12    # 60 min
+    _LOSS_WARN_AVG       = 3.0   # % média em 30 min → atenção
+    _LOSS_WARN_BAD_COUNT = 3     # ou: ≥3 das 6 janelas com perda ≥ _LOSS_BAD_WINDOW
+    _LOSS_BAD_WINDOW     = 5.0
+    _LOSS_CRIT_AVG       = 10.0  # % média em 30 min → crítico
+    _LOSS_CRIT_CLEAR     = 5.0   # crítico fecha: média 1h < 5% e nenhuma janela ≥ 10%
+    _LOSS_CLEAR_AVG      = 1.0   # atenção fecha: média 1h < 1% e nenhuma janela ≥ 5%
+
+    def _check_wan_loss_alerts(self) -> None:
+        """Alerta de perda de pacotes alta e sustentada em cada link WAN."""
+        status_df = self._db.get_latest_wan_status()
+        down = set()
+        if not status_df.empty:
+            down = {r["interface"] for _, r in status_df.iterrows()
+                    if str(r.get("status") or "").lower() == "down"}
+        for iface, data in self._wan_loss_windows().items():
+            all_w = data["windows"]
+            wins  = all_w[-self._LOSS_WINDOWS:]
+            clear = [l for _, l in all_w[-self._LOSS_CLEAR_WINDOWS:]]
+            clear_avg = sum(clear) / len(clear) if clear else 0.0
+            clear_ok  = len(clear) >= self._LOSS_CLEAR_WINDOWS
+            warn_key, crit_key = f"wan:loss:{iface}", f"wan:loss_crit:{iface}"
+            if iface in down:
+                # Link caído já tem alerta próprio (wan:<iface>); perda aqui seria ruído.
+                self._db.resolve_alert(warn_key)
+                self._db.resolve_alert(crit_key)
+                continue
+            if len(wins) < self._LOSS_WINDOWS:
+                continue  # dados insuficientes: não abre nem fecha
+            losses = [l for _, l in wins]
+            avg    = sum(losses) / len(losses)
+            bad    = sum(1 for l in losses if l >= self._LOSS_BAD_WINDOW)
+            peak   = max(losses)
+            label  = f"{iface} ({data['isp']})" if data.get("isp") else iface
+            facts  = (f"Média {avg:.1f}% nos últimos 30 min · {bad} de {len(losses)} janelas "
+                      f"de 5 min com perda ≥{self._LOSS_BAD_WINDOW:.0f}% · pico {peak:.1f}%.")
+            entity = f"wan_iface:{iface}"
+
+            if avg >= self._LOSS_CRIT_AVG:
+                self._db.upsert_alert(
+                    source_key=crit_key, severity="critical", category="wan",
+                    title=f"Perda de pacotes crítica — {label}",
+                    message=f"{facts} Link degradado: tráfego e VPN sobre ele podem falhar.",
+                    entity=entity, entity_label=label,
+                )
+            elif clear_ok and clear_avg < self._LOSS_CRIT_CLEAR and max(clear) < self._LOSS_CRIT_AVG:
+                self._db.resolve_alert(crit_key)
+
+            if avg >= self._LOSS_WARN_AVG or bad >= self._LOSS_WARN_BAD_COUNT:
+                self._db.upsert_alert(
+                    source_key=warn_key, severity="warning", category="wan",
+                    title=f"Perda de pacotes alta — {label}",
+                    message=f"{facts} Perda sustentada no link; acompanhar ou acionar a operadora.",
+                    entity=entity, entity_label=label,
+                )
+            elif clear_ok and clear_avg < self._LOSS_CLEAR_AVG and max(clear) < self._LOSS_BAD_WINDOW:
+                self._db.resolve_alert(warn_key)
 
     def _check_collector_health(self) -> None:
         """Alerta se o collector estiver travado ou atrasado."""
