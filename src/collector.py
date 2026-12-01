@@ -2375,12 +2375,22 @@ class DataCollector:
                         mins = int((now - since).total_seconds() // 60)
                         key = f"wan:failover:{iface}"
                         active_failover.add(key)
-                        if mins >= 15:
-                            msg = (f"{isp} fora há {mins} min; tráfego no {backup_isp}. Queda prolongada: "
-                                   f"provável modem {isp} travado ou sem sinal. Verifique as luzes do modem e "
-                                   f"reinicie-o; se não voltar, abra chamado na operadora.")
+                        modem = self._probe_modem(iface)
+                        if modem is False:
+                            diag = (f" Diagnóstico: o modem {isp} NÃO responde na rede local → modem "
+                                    f"travado/desligado. Ação: reiniciar o modem {isp}.")
+                        elif modem is True:
+                            diag = (f" Diagnóstico: o modem {isp} responde na rede local → o problema está "
+                                    f"na operadora (sinal/fibra/rota). Reiniciar o modem provavelmente não "
+                                    f"resolve; abra chamado na {isp}.")
                         else:
-                            msg = f"{isp} caiu há {mins} min; o UDM passou o tráfego para o {backup_isp}."
+                            diag = ""
+                        if mins >= 15:
+                            msg = (f"{isp} fora há {mins} min; tráfego no {backup_isp}. Queda prolongada."
+                                   + (diag or f" Provável modem {isp} travado ou sem sinal: verifique as "
+                                             f"luzes e reinicie-o; se não voltar, abra chamado na operadora."))
+                        else:
+                            msg = f"{isp} caiu há {mins} min; o UDM passou o tráfego para o {backup_isp}." + diag
                         self._db.upsert_alert(
                             key, "critical", "wan",
                             f"Failover: {isp} fora — rodando no {backup_isp}", msg,
@@ -2411,6 +2421,31 @@ class DataCollector:
 
         self._db.resolve_stale_alerts_by_prefix("wan:failover:", active_failover)
         self._db.resolve_stale_alerts_by_prefix("wan:flapping:", active_flap)
+
+    def _probe_modem(self, iface: str) -> Optional[bool]:
+        """
+        Ping no IP local do modem da interface (MODEM_IPS no .env, ex:
+        "WAN=192.168.15.1"). True = responde, False = não responde, None = não
+        configurado/sem como testar. Separa "modem travado" (reiniciar resolve)
+        de "operadora fora" (reiniciar não adianta). Só é chamado com failover
+        ativo — custo ~2 s nesse caso, zero no dia a dia.
+        """
+        import os
+        import subprocess
+        mapping = dict(
+            item.split("=", 1) for item in os.getenv("MODEM_IPS", "").replace(" ", "").split(",")
+            if "=" in item
+        )
+        ip = mapping.get(iface)
+        if not ip:
+            return None
+        try:
+            r = subprocess.run(["ping", "-c", "2", "-W", "1", ip],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+            return r.returncode == 0
+        except Exception as exc:
+            logger.warning("Ping no modem {} ({}) falhou: {}", iface, ip, exc)
+            return None
 
     def _primary_recovered_live(self, iface: str, since: datetime, live_by_iface: Dict) -> bool:
         """True se o wan_status ao vivo mostra o link ok/≥99% há ≥5 min, depois do failover."""

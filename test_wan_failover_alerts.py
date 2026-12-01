@@ -15,6 +15,8 @@ Cenários:
   4. Evento de retorno → alerta resolvido.
   5. Retorno SEM evento (faltou no log, visto em 13-15/11) mas link ok/≥99% há
      5+ min → alerta resolvido (não fica preso para sempre).
+  7. Diagnóstico: modem não responde → 'travado'; responde → 'operadora'.
+  8. Ping real no modem (127.0.0.1 responde, 192.0.2.1 não, sem config → None).
   6. Flapping: 4 incidentes em 30 min, cada um com 2 eventos no mesmo segundo
      → warning com "4 quedas" (não 8). 2 incidentes → sem alerta.
 
@@ -55,6 +57,7 @@ class _FakeAPI:
 
 
 def _setup():
+    os.environ.pop("MODEM_IPS", None)   # sem ping real nos cenários antigos
     path = os.path.join(tempfile.mkdtemp(), "t.db")
     db = DatabaseManager(f"sqlite:///{path}")
     db.initialize_schema()
@@ -163,6 +166,31 @@ def test_two_incidents_is_not_flapping():
     col._collect_wan_events()
     col._check_failover_alerts()
     assert not _active(db, "wan:flapping:")
+
+
+def test_diagnosis_modem_hung_vs_isp():
+    for probe, must, must_not in ((False, "travado", "operadora (sinal"),
+                                  (True, "na operadora", "travado"),
+                                  (None, "reinicie", "Diagnóstico")):
+        db, api, col = _setup()
+        col._probe_modem = lambda iface, _p=probe: _p
+        api.events = [_ev("NETWORK_FAILED_OVER_TO_BACKUP_WAN", 20, FAILOVER_WAN_ID="WAN2")]
+        col._collect_wan_events()
+        _wan_status(db, "WAN", "error", 0.0, [0])
+        col._check_failover_alerts()
+        msg = _active(db, "wan:failover:")["wan:failover:WAN"].message
+        assert must in msg and must_not not in msg, (probe, msg)
+
+
+def test_probe_modem_real_ping():
+    _, _, col = _setup()
+    os.environ["MODEM_IPS"] = "WAN=127.0.0.1,WAN2=192.0.2.1"
+    try:
+        assert col._probe_modem("WAN") is True
+        assert col._probe_modem("WAN2") is False     # TEST-NET-1: nunca responde
+        assert col._probe_modem("WAN9") is None      # não configurado
+    finally:
+        os.environ.pop("MODEM_IPS", None)
 
 
 if __name__ == "__main__":
