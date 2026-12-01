@@ -279,8 +279,18 @@ def wan_card(
     lat_color: str = "#e6edf3",
     fresh_badge: str = "",
     availability: float | None = None,
+    isp: str | None = None,
+    loss_pct: float | None = None,
 ) -> str:
     interface, ip, uptime = esc(interface), esc(ip), esc(uptime)
+    isp_html = f' <span style="color:#8b949e; font-weight:500;">· {esc(isp)}</span>' if isp else ""
+    # Perda do UDM na última janela de 5 min fechada — o "Qualidade %" (sondas do
+    # ping.ui.com) mostrava 99,9% na Brisanet com 2,9% de perda média em 24h.
+    if loss_pct is None:
+        loss_str, loss_color = "—", "#7d8798"
+    else:
+        loss_str = f"{loss_pct:.1f}%"
+        loss_color = "#ff7b72" if loss_pct >= 5 else "#ffa657" if loss_pct >= 1 else "#3fb950"
     color  = "#3fb950" if status else "#ff7b72"
     badge  = "● ONLINE" if status else "✕ OFFLINE"
     bg     = "rgba(63,185,80,0.05)" if status else "rgba(255,123,114,0.05)"
@@ -305,7 +315,7 @@ def wan_card(
      border-radius:12px; padding:18px 20px; margin:4px 0;
      box-shadow:0 2px 8px rgba(0,0,0,0.3);">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-    <div style="color:#e6edf3; font-size:16px; font-weight:700;">🌐 {interface}{fresh_badge}</div>
+    <div style="color:#e6edf3; font-size:16px; font-weight:700;">🌐 {interface}{isp_html}{fresh_badge}</div>
     <div style="background:rgba({('63,185,80' if status else '255,123,114')},0.15);
          color:{color}; border:1px solid {color};
          border-radius:20px; padding:3px 12px; font-size:11px; font-weight:700;
@@ -313,8 +323,9 @@ def wan_card(
   </div>
   <div style="color:#58a6ff; font-size:18px; font-weight:700; margin-bottom:10px;
        font-family:monospace;">{ip}</div>
-  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+  <div style="display:grid; grid-template-columns:1fr 1fr 1fr 1fr; gap:8px;">
     {mini_stat("Latência", latency, lat_color, size=14)}
+    {mini_stat("Perda 5 min", loss_str, loss_color, size=14)}
     {mini_stat("⬇ Download", rx, "#58a6ff", size=13)}
     {mini_stat("⬆ Upload", tx, "#3fb950", size=13)}
   </div>

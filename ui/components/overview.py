@@ -65,6 +65,11 @@ def _load_latest_snapshots(_db: DatabaseManager) -> pd.DataFrame:
     return _db.get_latest_client_snapshots()
 
 @st.cache_data(ttl=60, show_spinner=False)
+def _load_isp_names(_db: DatabaseManager) -> dict:
+    return _db.get_wan_isp_names()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
 def _load_vpn(_db: DatabaseManager) -> pd.DataFrame:
     return _db.get_vpn_status()
 
@@ -113,7 +118,7 @@ def _section(label: str, sub: str = "", accent: str = None) -> None:
 
 # ── WAN ───────────────────────────────────────────────────────────────────────
 
-def _render_wan(wan_df: pd.DataFrame) -> None:
+def _render_wan(wan_df: pd.DataFrame, isp_names: dict | None = None) -> None:
     _section("WAN LINKS", "Real-time connectivity status", _C["blue"])
 
     if wan_df.empty:
@@ -136,6 +141,8 @@ def _render_wan(wan_df: pd.DataFrame) -> None:
         ip_s     = row.get("wan_ip") or "—"
         avail    = row.get("availability")
         avail_v  = float(avail) if pd.notna(avail) else None
+        loss     = row.get("packet_loss_pct")
+        loss_v   = float(loss) if loss is not None and pd.notna(loss) else None
 
         with col:
             st.markdown(
@@ -150,6 +157,8 @@ def _render_wan(wan_df: pd.DataFrame) -> None:
                     lat_color    = lc,
                     fresh_badge  = fresh,
                     availability = avail_v,
+                    isp          = (isp_names or {}).get(iface),
+                    loss_pct     = loss_v,
                 ),
                 unsafe_allow_html=True,
             )
@@ -547,7 +556,7 @@ def render(db: DatabaseManager) -> None:
     snap_df = _load_latest_snapshots(db)
 
     _render_agent_insight(db)
-    _render_wan(wan_df)
+    _render_wan(wan_df, _load_isp_names(db))
     st.markdown(f'<div style="height:4px;"></div>', unsafe_allow_html=True)
     _render_system_bar(db)
     st.markdown(f'<div style="height:4px;"></div>', unsafe_allow_html=True)

@@ -57,6 +57,9 @@ class WANStatus(Base):
     # de pacote/instabilidade real (ex: WAN2/Alares chegou a mostrar 93,5% de disponibilidade
     # enquanto status='ok' — achado da auditoria de 2026-09-04, confirmado ao vivo).
     availability = Column(Float)
+    # % de perda de pacotes medida pelo UDM na última janela de 5 min FECHADA
+    # (aggregated-dashboard → wan_activity.avg_packet_loss_pct). Adicionado 2026-12-01.
+    packet_loss_pct = Column(Float)
 
     __table_args__ = (
         Index("ix_wan_interface_ts", "interface", "timestamp"),
@@ -485,6 +488,12 @@ class DashboardStat(Base):
     latency_max   = Column(Float)    # ms
     dropped_rate  = Column(Float)    # dropped_rate_avg (fraction 0-1)
     retries_rate  = Column(Float)    # retries_rate_avg (fraction 0-1)
+    # WAN2 (2026-12-01): antes só a WAN1 tinha latência/perda por hora, e o link
+    # com perda real (Brisanet) não aparecia na página Qualidade WAN.
+    wan2_latency_avg  = Column(Float)
+    wan2_latency_min  = Column(Float)
+    wan2_latency_max  = Column(Float)
+    wan2_dropped_rate = Column(Float)  # fração 0-1
 
 
 class TrafficFlow(Base):
