@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import pandas as pd
 import schedule
 from loguru import logger
 
@@ -92,6 +93,7 @@ class DataCollector:
             self._sync_clients()
             self._collect_client_snapshots()
             self._collect_wan_status()
+            self._collect_wan_events()
             self._collect_wan_throughput()
             self._collect_dashboard_stats()
             self._collect_device_statistics()
@@ -2174,15 +2176,22 @@ class DataCollector:
 
     def _check_and_generate_alerts(self) -> None:
         """Compara o estado atual com os dados do DB e gera/resolve alertas."""
-        try:
-            self._check_vpn_alerts()
-            self._check_wan_alerts()
-            self._check_security_alerts()
-            self._check_performance_alerts()
-            self._check_packet_loss_alerts()
-            self._check_collector_health()
-        except Exception as exc:
-            logger.debug("Alert check error (non-critical): {}", exc)
+        # Cada checagem isolada: antes, um único try engolia a exceção em nível
+        # DEBUG — se a checagem de VPN quebrasse, as de WAN/segurança/saúde do
+        # coletor simplesmente não rodavam, sem nenhum rastro no log.
+        for check in (
+            self._check_vpn_alerts,
+            self._check_wan_alerts,
+            self._check_failover_alerts,
+            self._check_security_alerts,
+            self._check_performance_alerts,
+            self._check_packet_loss_alerts,
+            self._check_collector_health,
+        ):
+            try:
+                check()
+            except Exception as exc:
+                logger.exception("Falha na checagem de alertas {}: {}", check.__name__, exc)
 
     def _check_performance_alerts(self) -> None:
         """
@@ -2256,6 +2265,165 @@ class DataCollector:
                 )
             else:
                 self._db.resolve_alert(key)
+
+    # ------------------------------------------------------------------
+    # Eventos de link (failover / quedas) — system-log INTERNET_AND_WAN
+    # ------------------------------------------------------------------
+
+    _WAN_EVENTS_STATE_KEY = "wan_events_last_ms"
+    _WAN_EVENTS_BACKFILL_DAYS = 60
+    # Nomenclatura do UDM nos eventos (WAN1/WAN2) → interface usada em wan_status
+    _WAN_ID_TO_IFACE = {"WAN1": "WAN", "WAN2": "WAN2"}
+
+    def _collect_wan_events(self) -> None:
+        """
+        Ingere eventos INTERNET_AND_WAN do system-log (queda, restauração,
+        failover/retorno, perda de pacotes). Cursor em collection_state com 10 min
+        de sobreposição; dedupe pelo id do evento. Primeira execução: 60 dias.
+        """
+        import re as _re
+        now_ms = int(time.time() * 1000)
+        raw = self._db.get_state(self._WAN_EVENTS_STATE_KEY)
+        try:
+            frm = int(raw) - 10 * 60_000 if raw else now_ms - self._WAN_EVENTS_BACKFILL_DAYS * 86_400_000
+        except ValueError:
+            frm = now_ms - self._WAN_EVENTS_BACKFILL_DAYS * 86_400_000
+
+        def _param(e: Dict, k: str) -> Optional[str]:
+            v = (e.get("parameters") or {}).get(k)
+            return (v.get("name") or v.get("id")) if isinstance(v, dict) else v
+
+        def _secs(txt: Optional[str]) -> Optional[int]:
+            if not txt:
+                return None
+            parts = _re.findall(r"(\d+)\s*([dhms])", str(txt))
+            return sum(int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in parts) if parts else None
+
+        events: List[Dict] = []
+        for page in range(1, 30):
+            batch, _ = self._api.get_system_log(
+                categories=["INTERNET_AND_WAN"], page_size=200, page_num=page,
+                ts_from=frm, ts_to=now_ms,
+            )
+            events += batch or []
+            if not batch or len(batch) < 200:
+                break
+
+        records, max_ts = [], int(raw) if raw and raw.isdigit() else 0
+        for e in events:
+            if not e.get("id") or not e.get("timestamp"):
+                continue
+            ts_ms = int(e["timestamp"])
+            max_ts = max(max_ts, ts_ms)
+            cnt = _param(e, "COUNT")
+            records.append({
+                "id":              str(e["id"]),
+                "timestamp":       datetime.utcfromtimestamp(ts_ms / 1000),
+                "key":             _re.sub(r"_\d+$", "", e.get("key") or e.get("event") or ""),
+                "wan_id":          _param(e, "WAN_ID"),
+                "wan_name":        _param(e, "WAN_NAME"),
+                "isp_name":        _param(e, "ISP_NAME"),
+                "subnet":          _param(e, "WAN_SUBNET"),
+                "duration_s":      _secs(_param(e, "DURATION")),
+                "count":           int(cnt) if cnt and str(cnt).isdigit() else None,
+                "failover_wan_id": _param(e, "FAILOVER_WAN_ID"),
+                "severity":        e.get("severity"),
+            })
+        inserted = self._db.insert_wan_events(records)
+        if max_ts:
+            self._db.upsert_state(self._WAN_EVENTS_STATE_KEY, str(max_ts))
+        if inserted:
+            logger.info("Eventos de link (INTERNET_AND_WAN): {} novos de {} recebidos", inserted, len(records))
+
+    def _check_failover_alerts(self) -> None:
+        """
+        wan:failover:<iface> (crítico) — link principal caiu e o tráfego está no
+        reserva. Estado vem do último evento FAILED_OVER/RETURNED/RESTORED do link;
+        como eventos de retorno às vezes faltam (visto em 13-15/11), também
+        considera retornado se o wan_status ao vivo do link estiver ok com
+        disponibilidade ≥99% nas leituras dos últimos 5 min posteriores ao failover.
+        Acima de 15 min no reserva, a mensagem passa a indicar modem travado.
+
+        wan:flapping:<iface> (warning) — ≥3 incidentes de queda em 30 min.
+        Eventos do mesmo incidente (FAILED_TEMPORARY + FAILED_OVER_TEMPORARY no
+        mesmo segundo) são agrupados em janelas de 60s para não contar em dobro.
+        """
+        ev = self._db.get_wan_events(hours=24 * 7)
+        now = datetime.utcnow()
+        live = self._db.get_latest_wan_status()
+        live_by_iface = {r["interface"]: r for _, r in live.iterrows()} if not live.empty else {}
+
+        state_keys = {"NETWORK_FAILED_OVER_TO_BACKUP_WAN", "NETWORK_RETURNED_FROM_BACKUP_WAN",
+                      "NETWORK_WAN_RESTORED"}
+        active_failover, active_flap = set(), set()
+
+        if not ev.empty:
+            for wan_id, grp in ev.groupby("wan_id"):
+                iface = self._WAN_ID_TO_IFACE.get(wan_id, wan_id)
+                isp = (grp["isp_name"].dropna().iloc[-1] if grp["isp_name"].notna().any() else iface)
+                entity, label = f"wan_iface:{iface}", f"WAN {iface}"
+
+                # ── failover em curso?
+                st = grp[grp["key"].isin(state_keys)]
+                if not st.empty and st.iloc[-1]["key"] == "NETWORK_FAILED_OVER_TO_BACKUP_WAN":
+                    since = st.iloc[-1]["timestamp"]
+                    backup_id = st.iloc[-1]["failover_wan_id"]
+                    backup_isp = (ev[ev["wan_id"] == backup_id]["isp_name"].dropna().iloc[-1]
+                                  if backup_id and ev[ev["wan_id"] == backup_id]["isp_name"].notna().any()
+                                  else (backup_id or "reserva"))
+                    if not self._primary_recovered_live(iface, since, live_by_iface):
+                        mins = int((now - since).total_seconds() // 60)
+                        key = f"wan:failover:{iface}"
+                        active_failover.add(key)
+                        if mins >= 15:
+                            msg = (f"{isp} fora há {mins} min; tráfego no {backup_isp}. Queda prolongada: "
+                                   f"provável modem {isp} travado ou sem sinal. Verifique as luzes do modem e "
+                                   f"reinicie-o; se não voltar, abra chamado na operadora.")
+                        else:
+                            msg = f"{isp} caiu há {mins} min; o UDM passou o tráfego para o {backup_isp}."
+                        self._db.upsert_alert(
+                            key, "critical", "wan",
+                            f"Failover: {isp} fora — rodando no {backup_isp}", msg,
+                            entity=entity, entity_label=label,
+                        )
+
+                # ── instabilidade (flapping) nos últimos 30 min
+                fails = grp[grp["key"].isin({
+                    "NETWORK_WAN_FAILED", "NETWORK_WAN_FAILED_TEMPORARY",
+                    "NETWORK_FAILED_OVER_TO_BACKUP_WAN", "NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY",
+                }) & (grp["timestamp"] >= now - pd.Timedelta(minutes=30))]["timestamp"].sort_values()
+                incidents, last = 0, None
+                for ts in fails:
+                    if last is None or (ts - last).total_seconds() > 60:
+                        incidents += 1
+                    last = ts
+                if incidents >= 3:
+                    key = f"wan:flapping:{iface}"
+                    active_flap.add(key)
+                    self._db.upsert_alert(
+                        key, "warning", "wan",
+                        f"Link instável: {isp} ({incidents} quedas em 30 min)",
+                        f"{isp} caiu {incidents} vezes nos últimos 30 min. Cada troca de link derruba "
+                        f"chamadas, VPN e downloads em andamento. Se continuar, reinicie o modem {isp} "
+                        f"ou acione a operadora.",
+                        entity=entity, entity_label=label,
+                    )
+
+        self._db.resolve_stale_alerts_by_prefix("wan:failover:", active_failover)
+        self._db.resolve_stale_alerts_by_prefix("wan:flapping:", active_flap)
+
+    def _primary_recovered_live(self, iface: str, since: datetime, live_by_iface: Dict) -> bool:
+        """True se o wan_status ao vivo mostra o link ok/≥99% há ≥5 min, depois do failover."""
+        row = live_by_iface.get(iface)
+        if row is None or row.get("status") != "ok":
+            return False
+        avail = row.get("availability")
+        if avail is not None and not pd.isna(avail) and float(avail) < 99:
+            return False
+        recent = self._db.get_wan_status_since(iface, max(since, datetime.utcnow() - pd.Timedelta(minutes=5)))
+        return (not recent.empty
+                and (recent["timestamp"].min() <= datetime.utcnow() - pd.Timedelta(minutes=4))
+                and (recent["status"] == "ok").all())
 
     def _check_wan_alerts(self) -> None:
         wan_df = self._db.get_latest_wan_status()

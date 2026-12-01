@@ -157,6 +157,11 @@ section.stMain [data-testid="stCaptionContainer"],
 section.stMain [data-testid="stCaptionContainer"] p {
     color: #8b949e !important;
 }
+section.stMain [data-testid="stExpander"] summary,
+section.stMain [data-testid="stExpander"] summary:hover,
+section.stMain [data-testid="stExpander"] details[open] > summary {
+    background: #161b22 !important;   /* aberto, o Streamlit pinta o cabeçalho de branco */
+}
 section.stMain [data-testid="stExpander"] details {
     background: #161b22 !important;
     border: 1px solid #21262d !important;

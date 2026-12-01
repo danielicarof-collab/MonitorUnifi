@@ -26,6 +26,8 @@ from src.database_manager import DatabaseManager
 from ui.components.theme import (
     show_plotly,
     _LOCAL_TZ,
+    esc,
+    to_local,
     fmt_bytes,
     latency_color,
     metric_card,
@@ -266,6 +268,92 @@ def _render_table(df: pd.DataFrame) -> None:
         )
 
 
+# ── Estabilidade dos links (eventos do UDM) ──────────────────────────────────
+
+_EVENT_LABELS = {
+    "NETWORK_FAILED_OVER_TO_BACKUP_WAN":           ("🔀", "Failover para o link reserva", CRIT_COLOR),
+    "NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY": ("🔀", "Failover momentâneo", WARN_COLOR),
+    "NETWORK_RETURNED_FROM_BACKUP_WAN":            ("↩️", "Voltou ao link principal", GOOD_COLOR),
+    "NETWORK_WAN_FAILED":                          ("🔴", "Link caiu", CRIT_COLOR),
+    "NETWORK_WAN_FAILED_TEMPORARY":                ("🟠", "Queda curta", WARN_COLOR),
+    "NETWORK_WAN_FAILED_MULTIPLE_TIMES":           ("🔁", "Quedas repetidas", WARN_COLOR),
+    "NETWORK_WAN_RESTORED":                        ("🟢", "Link restabelecido", GOOD_COLOR),
+    "ISP_PACKET_LOSS":                             ("📉", "Perda de pacotes na operadora", WARN_COLOR),
+    "ISP_HIGH_LATENCY":                            ("🐢", "Latência alta na operadora", WARN_COLOR),
+}
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_events(_db: DatabaseManager, days: int) -> pd.DataFrame:
+    return _db.get_wan_events(hours=24 * days)
+
+
+def _fmt_dur(sec) -> str:
+    if sec is None or pd.isna(sec):
+        return "—"
+    sec = int(sec)
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m, s_ = divmod(r, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}min"
+    if m:
+        return f"{m}min {s_}s"
+    return f"{s_}s"
+
+
+def _render_link_stability(db: DatabaseManager) -> None:
+    days = 60
+    st.markdown(section_header(
+        "Estabilidade dos links",
+        f"Quedas e failovers registrados pelo UDM nos últimos {days} dias",
+        "🔀",
+    ), unsafe_allow_html=True)
+    ev = _load_events(db, days)
+    if ev.empty:
+        st.info("Nenhum evento de queda ou failover registrado no período.")
+        return
+
+    cols = st.columns(max(1, ev["wan_id"].nunique()))
+    for col, (wan_id, g) in zip(cols, sorted(ev.groupby("wan_id"), key=lambda x: x[0] or "")):
+        isp = g["isp_name"].dropna().iloc[-1] if g["isp_name"].notna().any() else wan_id
+        k = g["key"]
+        drops    = int(k.isin(["NETWORK_WAN_FAILED", "NETWORK_WAN_FAILED_TEMPORARY"]).sum())
+        failover = int((k == "NETWORK_FAILED_OVER_TO_BACKUP_WAN").sum())
+        loss     = int(k.isin(["ISP_PACKET_LOSS", "ISP_HIGH_LATENCY"]).sum())
+        # Quedas longas às vezes só aparecem no evento de retorno do reserva
+        # (15-16/11: 32h no Brisanet sem nenhum "restabelecido") — mostrar os dois.
+        down_s   = g.loc[k == "NETWORK_WAN_RESTORED", "duration_s"].fillna(0).sum()
+        backup_s = g.loc[k == "NETWORK_RETURNED_FROM_BACKUP_WAN", "duration_s"].fillna(0).sum()
+        color    = WAN1_COLOR if wan_id == "WAN1" else WAN2_COLOR
+        sub = f"{failover} failovers"
+        if backup_s:
+            sub += f" (no reserva {_fmt_dur(backup_s)})"
+        sub += f" · quedas somam {_fmt_dur(down_s)} · {loss} alertas de perda/latência"
+        col.markdown(metric_card(f"{isp} ({wan_id}) — quedas", str(drops), sub, "📶", color),
+                     unsafe_allow_html=True)
+
+    recent = ev.sort_values("timestamp", ascending=False).head(25).copy()
+    recent["ts"] = to_local(recent["timestamp"])
+    rows = []
+    for _, r in recent.iterrows():
+        icon, label, color = _EVENT_LABELS.get(r["key"], ("•", r["key"], TEXT_MUTED))
+        dur = _fmt_dur(r["duration_s"]) if r["duration_s"] is not None and not pd.isna(r["duration_s"]) else ""
+        rows.append(
+            f'<div style="display:flex; gap:12px; padding:6px 10px; border-bottom:1px solid #21262d; font-size:13px;">'
+            f'<span style="color:#8b949e; min-width:96px; font-family:monospace;">{r["ts"]:%d/%m %H:%M}</span>'
+            f'<span style="min-width:22px;">{icon}</span>'
+            f'<span style="color:#c9d1d9; min-width:120px;">{esc(r["isp_name"] or r["wan_id"] or "")}</span>'
+            f'<span style="color:{color}; flex:1;">{esc(label)}</span>'
+            f'<span style="color:#8b949e;">{esc(dur)}</span></div>'
+        )
+    with st.expander("📜 Últimos 25 eventos de link", expanded=False):
+        st.markdown('<div style="background:#0d1117; border:1px solid #21262d; border-radius:8px;">'
+                    + "".join(rows) + "</div>", unsafe_allow_html=True)
+
+
 # ── Página ────────────────────────────────────────────────────────────────────
 
 def render(db: DatabaseManager) -> None:
@@ -282,6 +370,7 @@ def render(db: DatabaseManager) -> None:
     if df.empty:
         st.info("Ainda não há histórico de qualidade WAN. O coletor grava uma linha "
                 "por hora fechada; os primeiros dados aparecem em até 1 hora.")
+        _render_link_stability(db)
         return
 
     first = df["ts"].min()
@@ -300,5 +389,6 @@ def render(db: DatabaseManager) -> None:
         _render_wan_traffic(df, "wan2", "WAN2", WAN2_COLOR)
 
     _render_table(df)
+    _render_link_stability(db)
     st.caption("Taxa de retransmissão Wi-Fi (retries) não aparece aqui: o UniFi OS 6.x "
                "só informa o valor do momento, sem histórico por hora.")

@@ -391,6 +391,31 @@ class PortForward(Base):
     log       = Column(Boolean, default=False)
 
 
+class WanEvent(Base):
+    """
+    Eventos de link do UDM (system-log, categoria INTERNET_AND_WAN): queda,
+    restauração, failover para o link reserva e retorno, perda de pacotes.
+
+    Fonte de verdade para "o failover funcionou?". Até 2026-12-01 o coletor não
+    lia essa categoria, então 8 failovers e 48h de Brisanet fora em 60 dias
+    passaram sem nenhum alerta. Chave primária = id (UUID) do próprio evento,
+    para a ingestão ser idempotente.
+    """
+    __tablename__ = "wan_events"
+
+    id              = Column(String(64), primary_key=True)   # UUID do evento no UDM
+    timestamp       = Column(DateTime, nullable=False, index=True)
+    key             = Column(String(80), index=True)          # ex: NETWORK_FAILED_OVER_TO_BACKUP_WAN
+    wan_id          = Column(String(10))                      # WAN1 / WAN2 (nomenclatura do UDM)
+    wan_name        = Column(String(100))
+    isp_name        = Column(String(100))
+    subnet          = Column(String(50))
+    duration_s      = Column(Integer)                         # DURATION do evento, em segundos
+    count           = Column(Integer)                         # COUNT (FAILED_MULTIPLE_TIMES)
+    failover_wan_id = Column(String(10))                      # link que assumiu (eventos de failover)
+    severity        = Column(String(20))
+
+
 class Alert(Base):
     """
     Eventos de alerta gerados pelo motor de monitoramento.

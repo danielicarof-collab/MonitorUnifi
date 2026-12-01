@@ -20,7 +20,7 @@ from src.models import (
     CollectionState, DPITraffic, FirewallBlock, Threat, VPNStatus, WANStatus,
     DeviceStat, NetworkStat, PortStat, SpeedtestResult,
     WANThroughput, FirewallRule, PortForward, DashboardStat, Alert, AgentInsight,
-    TrafficFlow,
+    TrafficFlow, WanEvent,
 )
 from src.tomticket_client import maybe_open_ticket
 
@@ -951,6 +951,17 @@ class DatabaseManager:
             "availability": r.availability,
             "timestamp":    r.timestamp,
         } for r in rows])
+
+    def get_wan_status_since(self, interface: str, since: datetime) -> pd.DataFrame:
+        """Leituras de wan_status de uma interface a partir de `since` (UTC)."""
+        with self._session() as sess:
+            rows = (
+                sess.query(WANStatus.timestamp, WANStatus.status, WANStatus.availability)
+                .filter(WANStatus.interface == interface, WANStatus.timestamp >= since)
+                .order_by(WANStatus.timestamp.asc())
+                .all()
+            )
+        return pd.DataFrame(rows, columns=["timestamp", "status", "availability"]) if rows else pd.DataFrame()
 
     def get_top_threats(self, days: int = 30, limit: int = 10) -> pd.DataFrame:
         since = datetime.utcnow() - timedelta(days=days)
@@ -2339,6 +2350,35 @@ class DatabaseManager:
             sess.commit()
         return inserted
 
+    # ------------------------------------------------------------------
+    # WAN events (system-log INTERNET_AND_WAN) — quedas, failover, perda
+    # ------------------------------------------------------------------
+
+    def insert_wan_events(self, records: List[Dict[str, Any]]) -> int:
+        """Insere eventos novos (dedupe pelo id do UDM). Retorna quantos eram novos."""
+        if not records:
+            return 0
+        with self._session() as sess:
+            ids = [r["id"] for r in records]
+            seen = {row[0] for row in sess.query(WanEvent.id).filter(WanEvent.id.in_(ids)).all()}
+            new = [WanEvent(**r) for r in records if r["id"] not in seen]
+            sess.add_all(new)
+            sess.commit()
+            return len(new)
+
+    def get_wan_events(self, hours: int = 24 * 60, keys: Optional[List[str]] = None) -> pd.DataFrame:
+        since = datetime.utcnow() - timedelta(hours=hours)
+        with self._session() as sess:
+            q = sess.query(WanEvent).filter(WanEvent.timestamp >= since)
+            if keys:
+                q = q.filter(WanEvent.key.in_(keys))
+            rows = q.order_by(WanEvent.timestamp.asc()).all()
+        if not rows:
+            return pd.DataFrame()
+        cols = ["id", "timestamp", "key", "wan_id", "wan_name", "isp_name", "subnet",
+                "duration_s", "count", "failover_wan_id", "severity"]
+        return pd.DataFrame([{c: getattr(r, c) for c in cols} for r in rows])
+
     def get_wan_throughput_history(
         self, hours: int = 24, interval: str = "hourly"
     ) -> pd.DataFrame:
@@ -2518,6 +2558,7 @@ class DatabaseManager:
             (SpeedtestResult,   "timestamp",   180),  # 1/semana — volume baixo, mantém histórico maior
             (WANThroughput,     "timestamp",   180),  # relatórios mensais dependem de alguns meses de histórico
             (DashboardStat,     "timestamp",   180),  # idem — usado no relatório PDF mensal
+            (WanEvent,          "timestamp",   365),  # poucos eventos/mês; histórico longo de estabilidade dos links
             (AgentInsight,      "created_at",  180),
         ]
         for model, ts_col, retention in high_freq:
