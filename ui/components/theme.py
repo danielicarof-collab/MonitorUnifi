@@ -137,6 +137,32 @@ section[data-testid="stSidebar"] .stRadio label { font-size: 13px !important; }
     border-radius: 0 0 10px 10px !important;
 }
 
+/* ── Widgets nativos na área principal (Streamlit 1.5x) ──
+   O config.toml força base="light" (textColor #1a1a2e) mas a área principal tem
+   fundo escuro: rótulos de radio/select, expanders e captions ficavam com texto
+   escuro sobre fundo escuro, ilegíveis em todas as páginas (achado 2026-12-01).
+   Os seletores antigos (.streamlit-expanderHeader, .stCaption) não existem mais
+   nesta versão do Streamlit — por isso usamos data-testid. Caixas de input
+   (select/text) continuam claras de propósito: texto escuro nelas está correto. */
+section.stMain [data-testid="stWidgetLabel"] p,
+section.stMain [data-testid="stRadio"] [role="radiogroup"] label p,
+section.stMain [data-testid="stCheckbox"] label p,
+section.stMain [data-testid="stExpander"] summary,
+section.stMain [data-testid="stExpander"] summary p,
+section.stMain [data-testid="stExpanderDetails"],
+section.stMain [data-testid="stExpanderDetails"] p {
+    color: #c9d1d9 !important;
+}
+section.stMain [data-testid="stCaptionContainer"],
+section.stMain [data-testid="stCaptionContainer"] p {
+    color: #8b949e !important;
+}
+section.stMain [data-testid="stExpander"] details {
+    background: #161b22 !important;
+    border: 1px solid #21262d !important;
+    border-radius: 10px !important;
+}
+
 /* ── Divisores ── */
 hr { border-color: #21262d !important; margin: 8px 0 !important; }
 

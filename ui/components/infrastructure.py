@@ -63,7 +63,15 @@ def _load_port_stats(_db: DatabaseManager, mac: str) -> pd.DataFrame:
 # Helpers
 # ------------------------------------------------------------------
 
+def _score(score) -> int | None:
+    """NaN do pandas (dispositivo sem métrica de satisfação, ex: gateway) → None."""
+    if score is None or pd.isna(score):
+        return None
+    return int(score)
+
+
 def _satisfaction_color(score: int | None) -> str:
+    score = _score(score)
     if score is None:
         return "#484f58"
     if score >= 80:
@@ -74,6 +82,7 @@ def _satisfaction_color(score: int | None) -> str:
 
 
 def _satisfaction_label(score: int | None) -> str:
+    score = _score(score)
     if score is None:
         return "—"
     if score >= 80:
@@ -111,18 +120,17 @@ def _ap_card(row: pd.Series) -> str:
     sat_color = _satisfaction_color(sat)
     sat_label = _satisfaction_label(sat)
 
-    clients_total = row.get("num_clients") or 0
-    clients_24g   = row.get("num_clients_24g") or 0
-    clients_5g    = row.get("num_clients_5g") or 0
-    clients_6g    = row.get("num_clients_6g") or 0
+    clients_total = _score(row.get("num_clients")) or 0
+    clients_24g   = _score(row.get("num_clients_24g")) or 0
+    clients_5g    = _score(row.get("num_clients_5g")) or 0
+    clients_6g    = _score(row.get("num_clients_6g")) or 0
 
     tx_rate = fmt_bytes_rate(row.get("tx_bytes_rate"))
     rx_rate = fmt_bytes_rate(row.get("rx_bytes_rate"))
     uptime  = fmt_uptime(row.get("uptime_sec"))
 
-    ch_24g = row.get("channel_24g")
-    ch_5g  = row.get("channel_5g")
-    ch_6g  = row.get("channel_6g")
+    # NaN (gateway sem rádio) é truthy — normaliza antes do `if ch_x`
+    ch_24g, ch_5g, ch_6g = (_score(row.get(k)) for k in ("channel_24g", "channel_5g", "channel_6g"))
     ch_str = ""
     if ch_24g:
         ch_str += f" 2.4GHz→ch{ch_24g}"
@@ -155,8 +163,7 @@ def _ap_card(row: pd.Series) -> str:
       <div style="color:#6b7280; font-size:10px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:4px;">Clientes</div>
       <div style="color:#58a6ff; font-size:20px; font-weight:700;">{clients_total}</div>
       <div style="color:#6b7280; font-size:11px;">
-        2.4G: {clients_24g} &nbsp;|&nbsp; 5G: {clients_5g}
-        {f" &nbsp;|&nbsp; 6G: {clients_6g}" if clients_6g else ""}
+        2.4G: {clients_24g} &nbsp;|&nbsp; 5G: {clients_5g}{f" &nbsp;|&nbsp; 6G: {clients_6g}" if clients_6g else ""}
       </div>
     </div>
     <div style="background:#0d1117; border:1px solid #21262d; border-radius:8px; padding:8px 12px;">
@@ -166,8 +173,7 @@ def _ap_card(row: pd.Series) -> str:
     </div>
   </div>
   <div style="margin-top:8px; color:#4b5563; font-size:11px;">
-    ⏱ Uptime: <span style="color:#8b949e;">{uptime}</span>
-    {f' &nbsp;|&nbsp; 📻 Canais: <span style="color:#8b949e;">{ch_str}</span>' if ch_str else ''}
+    ⏱ Uptime: <span style="color:#8b949e;">{uptime}</span>{f' &nbsp;|&nbsp; 📻 Canais: <span style="color:#8b949e;">{ch_str}</span>' if ch_str else ''}
   </div>
 </div>
 """
