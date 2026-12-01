@@ -10,8 +10,8 @@ import streamlit as st
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
     DEVICE_COLORS, DEVICE_ICONS,
-    fmt_bytes_rate, fmt_uptime, signal_bar,
-    metric_card, plotly_dark_layout, section_header, format_datetime, esc,
+    fmt_bytes_rate, fmt_uptime,
+    metric_card, plotly_dark_layout, esc,
     mini_stat,
 )
 

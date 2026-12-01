@@ -79,6 +79,8 @@ DPI_CATEGORIES: Dict[int, str] = {
 
 # Cache em memória — preenchido via get_dpi_categories() na primeira coleta
 _DPI_CATEGORIES_LIVE: Dict[int, str] = {}
+# Catálogo de apps DPI — id = (category << 16) | application (via get_dpi_applications())
+_DPI_APPS_LIVE: Dict[int, str] = {}
 
 BLOCK_EVENT_KEYS  = {"EVT_FW_", "EVT_TRAFFIC_RULE_", "EVT_FIREWALL_"}
 THREAT_EVENT_KEYS = {"EVT_IPS_", "EVT_IDPS_", "EVT_THREAT_"}
@@ -742,8 +744,97 @@ class UniFiAPIClient:
         return result if isinstance(result, list) else []
 
     def get_dpi_stats(self) -> List[Dict]:
+        """Legado /stat/dpi. No UniFi OS 6.x (UDM-Pro 6.0.19) responde 200 com [{}] — sem dados."""
         result = self._request("GET", "/stat/dpi")
         return result if isinstance(result, list) else []
+
+    def get_traffic_by_app(self, start_ms: int, end_ms: int) -> Optional[Dict[str, Any]]:
+        """
+        DPI por aplicativo/cliente numa janela [start_ms, end_ms).
+
+        Endpoint (NÃO-OFICIAL, v2): GET /proxy/network/v2/api/site/{site}/traffic
+        Usado pela própria UI do UniFi Network. Validado em 2026-12-01 no UDM-Pro 6.0.19:
+        janelas são aditivas (soma de [h0,h1)+[h1,h2) == [h0,h2)), granularidade ≥5min.
+        Retorna {"client_usage_by_app": [...], "total_usage_by_app": [...]} ou None.
+        IDs: application + category; nome via catálogo (category << 16) | application.
+        """
+        url = (f"{self._base_v2}/traffic?start={int(start_ms)}&end={int(end_ms)}"
+               f"&includeTrafficUsage=true&includeUnidentified=true")
+        resp = self._get_raw(url)
+        if resp is None or resp.status_code != 200:
+            logger.warning("DPI v2 /traffic indisponível (status={})",
+                           None if resp is None else resp.status_code)
+            return None
+        try:
+            body = resp.json()
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) and "client_usage_by_app" in body else None
+
+    def get_aggregated_dashboard(self, history_seconds: int = 86400) -> Optional[Dict[str, Any]]:
+        """
+        Dashboard agregado da UI do UniFi Network (NÃO-OFICIAL, v2).
+
+        Endpoint: GET /proxy/network/v2/api/site/{site}/aggregated-dashboard?historySeconds=N
+        Campo usado: wan_activity.activity_by_network_group.<WAN|WAN2>.history[] — buckets de
+        5min com avg_rx_rate_bps/avg_tx_rate_bps. ATENÇÃO: apesar do sufixo "_bps", o valor é
+        BYTES por segundo (validado 2026-12-01: soma*300s bate com o total DPI da mesma janela).
+        """
+        resp = self._get_raw(f"{self._base_v2}/aggregated-dashboard?historySeconds={int(history_seconds)}")
+        if resp is None or resp.status_code != 200:
+            return None
+        try:
+            body = resp.json()
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) else None
+
+    def get_dpi_applications(self) -> Dict[int, str]:
+        """
+        Catálogo global de apps DPI (Integration API oficial): GET /v1/dpi/applications.
+        O id é (category << 16) | application. Cacheado em _DPI_APPS_LIVE.
+        """
+        global _DPI_APPS_LIVE
+        apps: Dict[int, str] = {}
+        offset = 0
+        try:
+            while True:
+                resp = requests.get(
+                    f"{self.host}/proxy/network/integration/v1/dpi/applications",
+                    headers=self._headers_integrations(),
+                    verify=self.verify_ssl,
+                    timeout=15,
+                    params={"limit": 500, "offset": offset},
+                )
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+                page = data.get("data", [])
+                for entry in page:
+                    if entry.get("id") is not None and entry.get("name"):
+                        apps[int(entry["id"])] = entry["name"]
+                offset += len(page)
+                if not page or offset >= data.get("totalCount", 0):
+                    break
+        except Exception as exc:
+            logger.debug("Falha ao buscar catálogo de apps DPI: {}", exc)
+        if apps:
+            _DPI_APPS_LIVE = apps
+            logger.info("DPI applications atualizadas da API: {} apps", len(apps))
+        return apps
+
+    @staticmethod
+    def has_dpi_app_catalog() -> bool:
+        return bool(_DPI_APPS_LIVE)
+
+    @staticmethod
+    def dpi_app_name(cat_id: int, app_id: int) -> str:
+        """Resolve (categoria, app) → nome do app via catálogo; fallback 'App cat:app'."""
+        try:
+            key = (int(cat_id) << 16) | int(app_id)
+        except (TypeError, ValueError):
+            return ""
+        return _DPI_APPS_LIVE.get(key, f"App {cat_id}:{app_id}")
 
     def get_events(self, limit: int = 3000, start: int = 0) -> List[Dict]:
         """Log de eventos com fallback automático v1 → v2."""

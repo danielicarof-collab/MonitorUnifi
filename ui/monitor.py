@@ -8,7 +8,6 @@ from __future__ import annotations
 import html
 import os
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,7 +41,7 @@ C = {
     "border2":  "#253047",
     "text":     "#cdd9e5",
     "text2":    "#8b949e",
-    "text3":    "#4b5563",
+    "text3":    "#7d8798",
     "green":    "#2ea043",
     "green2":   "#3fb950",
     "amber":    "#d29922",
@@ -151,7 +150,7 @@ def _sparkline(values: list, color: str, width: int = 96, height: int = 26, fill
 def _fmt_uptime(s) -> str:
     if s is None: return "—"
     try: s = int(float(s))
-    except: return "—"
+    except (TypeError, ValueError): return "—"
     d, r = divmod(s, 86400); h, r = divmod(r, 3600); m, _ = divmod(r, 60)
     if d: return f"{d}d {h:02d}h"
     if h: return f"{h}h {m:02d}m"
@@ -161,7 +160,7 @@ def _fmt_uptime(s) -> str:
 def _fmt_rate(n) -> str:
     if n is None: return "—"
     try: n = float(n)
-    except: return "—"
+    except (TypeError, ValueError): return "—"
     for u in ("B/s","KB/s","MB/s","GB/s"):
         if n < 1024: return f"{n:.1f} {u}"
         n /= 1024
@@ -224,7 +223,7 @@ def _header(db: DatabaseManager) -> None:
     <div style="display:flex; align-items:center; gap:10px;">
       <div style="width:2px; height:28px; background:{C['blue']}; border-radius:1px;"></div>
       <div>
-        <div style="color:{C['blue2']}; font-size:9px; font-weight:700; text-transform:uppercase;
+        <div style="color:{C['blue2']}; font-size:11px; font-weight:700; text-transform:uppercase;
              letter-spacing:0.22em; font-family:'JetBrains Mono',monospace;">FOMENTO DO BRASIL</div>
         <div style="color:{C['text']}; font-size:15px; font-weight:700; letter-spacing:-0.01em;
              line-height:1.2;">Network Operations Center</div>
@@ -234,26 +233,26 @@ def _header(db: DatabaseManager) -> None:
     <div style="display:flex; align-items:center; gap:6px;">
       <div style="width:6px; height:6px; background:{sys_color}; border-radius:50%;
            {'animation:blink 1.4s infinite;' if 'DEGRADED' in sys_label or 'WARNING' in sys_label else ''}"></div>
-      <div style="color:{sys_color}; font-size:10px; font-weight:700; letter-spacing:0.12em;
+      <div style="color:{sys_color}; font-size:12px; font-weight:700; letter-spacing:0.12em;
            font-family:'JetBrains Mono',monospace;">{sys_label}</div>
     </div>
   </div>
 
   <div style="display:flex; align-items:center; gap:20px;">
     <div style="text-align:center;">
-      <div style="color:{C['text3']}; font-size:9px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:11px; text-transform:uppercase; letter-spacing:0.1em;
            font-family:'JetBrains Mono',monospace;">COLLECTOR</div>
       <div style="color:{coll_color}; font-size:11px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{coll_label}</div>
-      <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">{coll_age} ago</div>
+      <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">{coll_age} ago</div>
     </div>
     <div style="width:1px; height:28px; background:{C['border']};"></div>
     <div style="text-align:right;">
-      <div style="color:{C['text3']}; font-size:9px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:11px; text-transform:uppercase; letter-spacing:0.1em;
            font-family:'JetBrains Mono',monospace;">LOCAL TIME</div>
       <div style="color:{C['text2']}; font-size:11px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{now_str}</div>
-      <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">
+      <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">
         AUTO-REFRESH {_REFRESH}s</div>
     </div>
   </div>
@@ -268,7 +267,7 @@ def _section(label: str, accent: str = None) -> None:
     st.markdown(f"""
 <div style="padding:14px 24px 6px; display:flex; align-items:center; gap:8px;">
   <div style="width:2px; height:14px; background:{color}; border-radius:1px;"></div>
-  <div style="color:{C['text3']}; font-size:9px; font-weight:700; text-transform:uppercase;
+  <div style="color:{C['text3']}; font-size:11px; font-weight:700; text-transform:uppercase;
        letter-spacing:0.18em; font-family:'JetBrains Mono',monospace;">{label}</div>
 </div>
 """, unsafe_allow_html=True)
@@ -302,6 +301,19 @@ def _wan(db: DatabaseManager) -> None:
         tx_s   = _fmt_rate(row.get("tx_bytes"))
         ago    = _age(row.get("timestamp"))
 
+        avail = row.get("availability")
+        avail_v = float(avail) if avail is not None and avail == avail else None
+        if avail_v is None:
+            avail_str, avail_color = "—", C["text3"]
+        else:
+            avail_str = f"{avail_v:.1f}%"
+            if avail_v < 95.0:
+                avail_color = C["red2"]
+            elif avail_v < 99.0:
+                avail_color = C["amber2"]
+            else:
+                avail_color = C["green2"]
+
         baseline = baselines.get(iface)
         if lat_v and baseline and baseline > 0:
             ratio = lat_v / baseline
@@ -320,7 +332,7 @@ def _wan(db: DatabaseManager) -> None:
         spark_svg  = _sparkline(spark_vals, lat_color if lat_color != C["text"] else C["blue2"])
         spark_html = (
             f'<div style="margin-bottom:10px;">{spark_svg}'
-            f'<div style="color:{C["text3"]}; font-size:8px; margin-top:-2px;">últimas {len(spark_vals)} leituras</div></div>'
+            f'<div style="color:{C["text3"]}; font-size:10px; margin-top:-2px;">últimas {len(spark_vals)} leituras</div></div>'
             if spark_svg else ""
         )
 
@@ -334,13 +346,13 @@ def _wan(db: DatabaseManager) -> None:
     <div>
       <div style="color:{C['text']}; font-size:16px; font-weight:700; letter-spacing:-0.01em;
            font-family:'JetBrains Mono',monospace;">{iface}</div>
-      <div style="color:{color}; font-size:9px; font-weight:700; text-transform:uppercase;
+      <div style="color:{color}; font-size:11px; font-weight:700; text-transform:uppercase;
            letter-spacing:0.14em; margin-top:2px;">{'● ONLINE' if is_ok else '✕ OFFLINE'}</div>
     </div>
     <div style="text-align:right;">
       <div style="color:{C['blue2']}; font-size:13px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{ip}</div>
-      <div style="color:{C['text3']}; font-size:9px; margin-top:1px;
+      <div style="color:{C['text3']}; font-size:11px; margin-top:1px;
            font-family:'JetBrains Mono',monospace;">{ago} ago</div>
     </div>
   </div>
@@ -349,21 +361,21 @@ def _wan(db: DatabaseManager) -> None:
 
   <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-bottom:10px;">
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">LATENCY</div>
       <div style="color:{lat_color}; font-size:18px; font-weight:700;
-           font-family:'JetBrains Mono',monospace; line-height:1;">{lat_str}<span style="font-size:10px; font-weight:400;"> ms</span></div>
-      <div style="color:{lat_color}; font-size:8px; margin-top:2px; font-weight:600;
+           font-family:'JetBrains Mono',monospace; line-height:1;">{lat_str}<span style="font-size:12px; font-weight:400;"> ms</span></div>
+      <div style="color:{lat_color}; font-size:10px; margin-top:2px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{lat_tag}</div>
     </div>
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">RX ↓</div>
       <div style="color:{C['green2']}; font-size:13px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{rx_s}</div>
     </div>
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">TX ↑</div>
       <div style="color:{C['amber2']}; font-size:13px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{tx_s}</div>
@@ -372,9 +384,9 @@ def _wan(db: DatabaseManager) -> None:
 
   <div style="display:flex; justify-content:space-between; border-top:1px solid {C['border']};
        padding-top:8px;">
-    <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">
+    <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">
       UPTIME <span style="color:{C['text2']};">{upt}</span></div>
-    <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">
+    <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">
       {base_str}</div>
   </div>
 </div>
@@ -415,26 +427,26 @@ def _vpn(db: DatabaseManager) -> None:
     <div>
       <div style="color:{C['text']}; font-size:16px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{name}</div>
-      <div style="color:{color}; font-size:9px; font-weight:700; text-transform:uppercase;
+      <div style="color:{color}; font-size:11px; font-weight:700; text-transform:uppercase;
            letter-spacing:0.14em; margin-top:2px;">{'● CONNECTED' if is_up else '✕ DOWN'}</div>
     </div>
     <div style="text-align:right;">
       <div style="color:{C['blue2']}; font-size:12px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{rip}</div>
-      <div style="color:{C['text3']}; font-size:9px; margin-top:1px;
+      <div style="color:{C['text3']}; font-size:11px; margin-top:1px;
            font-family:'JetBrains Mono',monospace;">{ago} ago</div>
     </div>
   </div>
 
   <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:10px;">
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">UPTIME</div>
       <div style="color:{C['text']}; font-size:16px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{upt}</div>
     </div>
     <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px; padding:8px 10px;">
-      <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+      <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
            margin-bottom:3px; font-family:'JetBrains Mono',monospace;">SOURCE</div>
       <div style="color:{C['text2']}; font-size:11px; font-weight:600;
            font-family:'JetBrains Mono',monospace;">{src_lbl}</div>
@@ -483,12 +495,12 @@ def _kpi_strip(db: DatabaseManager) -> None:
             st.markdown(f"""
 <div style="margin:0 4px; background:{C['surface']}; border:1px solid {C['border']};
      border-top:2px solid {color}; border-radius:4px; padding:12px 14px; text-align:center;">
-  <div style="color:{C['text3']}; font-size:8px; font-weight:700; text-transform:uppercase;
+  <div style="color:{C['text3']}; font-size:10px; font-weight:700; text-transform:uppercase;
        letter-spacing:0.16em; font-family:'JetBrains Mono',monospace; margin-bottom:4px;">{label}</div>
   <div style="color:{color}; font-size:30px; font-weight:800; line-height:1;
        font-family:'JetBrains Mono',monospace;">{val}</div>
   {spark_html}
-  <div style="color:{sc}; font-size:9px; margin-top:2px;
+  <div style="color:{sc}; font-size:11px; margin-top:2px;
        font-family:'JetBrains Mono',monospace;">{sub}</div>
 </div>
 """, unsafe_allow_html=True)
@@ -504,7 +516,7 @@ def _reliability(db: DatabaseManager) -> None:
     if total >= 95:   grade, gc = "A+", C["green2"]
     elif total >= 90: grade, gc = "A",  C["green2"]
     elif total >= 80: grade, gc = "B",  C["amber2"]
-    elif total >= 70: grade, gc = "C",  C["amber"]
+    elif total >= 70: grade, gc = "C",  C["amber2"]
     else:             grade, gc = "D",  C["red2"]
 
     dims = [v for k, v in scores.items() if k != "total"]
@@ -524,10 +536,10 @@ def _reliability(db: DatabaseManager) -> None:
         dims_html += f"""
   <div style="background:{C['bg']}; border:1px solid {C['border']}; border-radius:3px;
        padding:10px 12px; text-align:center;">
-    <div style="color:{C['text3']}; font-size:8px; text-transform:uppercase; letter-spacing:0.1em;
+    <div style="color:{C['text3']}; font-size:10px; text-transform:uppercase; letter-spacing:0.1em;
          margin-bottom:3px; font-family:'JetBrains Mono',monospace;">{d['label']}</div>
     <div style="color:{pc}; font-size:16px; font-weight:700;
-         font-family:'JetBrains Mono',monospace; line-height:1;">{d['score']}<span style="color:{C['text3']}; font-size:10px;">/{d['max']}</span></div>
+         font-family:'JetBrains Mono',monospace; line-height:1;">{d['score']}<span style="color:{C['text3']}; font-size:12px;">/{d['max']}</span></div>
     {_bar(d['score'], d['max'])}
   </div>"""
 
@@ -536,9 +548,9 @@ def _reliability(db: DatabaseManager) -> None:
      border-left:2px solid {gc}; border-radius:4px; padding:14px 18px;">
   <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px;">
     <div>
-      <div style="color:{C['text3']}; font-size:8px; font-weight:700; text-transform:uppercase;
+      <div style="color:{C['text3']}; font-size:10px; font-weight:700; text-transform:uppercase;
            letter-spacing:0.18em; font-family:'JetBrains Mono',monospace;">RELIABILITY SCORE</div>
-      <div style="color:{C['text3']}; font-size:9px; margin-top:1px;">
+      <div style="color:{C['text3']}; font-size:11px; margin-top:1px;">
         Connectivity · Security · Hardware · Coverage</div>
     </div>
     <div style="display:flex; align-items:baseline; gap:6px;">
@@ -546,7 +558,7 @@ def _reliability(db: DatabaseManager) -> None:
            font-family:'JetBrains Mono',monospace; line-height:1;">{total}</div>
       <div>
         <div style="color:{C['text3']}; font-size:12px; font-weight:600;">/ {max_t}</div>
-        <div style="background:{gc}; color:#000; font-size:10px; font-weight:800;
+        <div style="background:{gc}; color:#000; font-size:12px; font-weight:800;
              padding:1px 6px; border-radius:2px; text-align:center;">{grade}</div>
       </div>
     </div>
@@ -565,7 +577,7 @@ def _rogue_signal(db: DatabaseManager) -> None:
     if df.empty:
         return
 
-    _section("ROGUE AP — SIGNAL BY MANAGED AP", C["red"])
+    _section("ROGUE AP — SIGNAL BY MANAGED AP", C["red2"])
 
     cards_html = ""
     for bssid, group in df.groupby("bssid"):
@@ -582,7 +594,7 @@ def _rogue_signal(db: DatabaseManager) -> None:
             color = C["red2"] if is_best else C["text2"]
             bars += f"""
     <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
-      <div style="width:52px; color:{color}; font-size:10px; font-weight:700;
+      <div style="width:52px; color:{color}; font-size:12px; font-weight:700;
            font-family:'JetBrains Mono',monospace;">{_esc(row['ap_name'])}</div>
       <div style="flex:1; background:{C['bg']}; border-radius:2px; height:8px;">
         <div style="width:{pct}%; height:8px; border-radius:2px; background:{color};"></div>
@@ -591,11 +603,11 @@ def _rogue_signal(db: DatabaseManager) -> None:
            font-family:'JetBrains Mono',monospace;">{sig}dBm{' ★' if is_best else ''}</div>
     </div>"""
         cards_html += f"""
-<div style="margin:0 24px 8px; background:{C['surface']}; border:1px solid {C['red2']};
-     border-left:3px solid {C['red2']}; border-radius:4px; padding:12px 16px;">
+<div style="margin:0 24px 8px; background:{C['surface']}; border:1px solid {C['border']};
+     border-top:2px solid {C['red2']}; border-radius:4px; padding:12px 16px;">
   <div style="color:{C['text']}; font-size:12px; font-weight:700; margin-bottom:2px;">
     SSID "{ssid}" — <span style="color:{C['text3']}; font-family:'JetBrains Mono',monospace; font-weight:400;">{bssid_s}</span></div>
-  <div style="color:{C['text3']}; font-size:9px; margin-bottom:8px;">
+  <div style="color:{C['text3']}; font-size:11px; margin-bottom:8px;">
     Sinal mais forte indica AP mais próximo fisicamente do transmissor não autorizado.</div>
   {bars.strip()}
 </div>"""
@@ -625,13 +637,12 @@ def _alerts(db: DatabaseManager) -> None:
     st.markdown(f"""
 <div style="margin:-4px 24px 8px; display:flex; align-items:center; gap:8px;">
   <div style="width:7px; height:7px; background:{dot_color}; border-radius:50%; {anim}"></div>
-  <div style="color:{dot_color}; font-size:9px; font-weight:700; letter-spacing:0.14em;
+  <div style="color:{dot_color}; font-size:11px; font-weight:700; letter-spacing:0.14em;
        font-family:'JetBrains Mono',monospace;">{dot_label}</div>
-  {f'<div style="background:rgba(218,54,51,0.12); color:{C["red2"]}; border:1px solid {C["red2"]}; border-radius:2px; padding:1px 8px; font-size:9px; font-weight:700; font-family:monospace;">{n_crit} CRITICAL</div>' if n_crit > 0 else ''}
-  {f'<div style="background:rgba(210,153,34,0.12); color:{C["amber2"]}; border:1px solid {C["amber2"]}; border-radius:2px; padding:1px 8px; font-size:9px; font-weight:700; font-family:monospace;">{n_warn} WARNING</div>' if n_warn > 0 else ''}
-  <div style="font-size:10px;">{correlated_note}</div>
+  {f'<div style="background:rgba(218,54,51,0.12); color:{C["red2"]}; border:1px solid {C["red2"]}; border-radius:2px; padding:1px 8px; font-size:11px; font-weight:700; font-family:monospace;">{n_crit} CRITICAL</div>' if n_crit > 0 else ''}
+  {f'<div style="background:rgba(210,153,34,0.12); color:{C["amber2"]}; border:1px solid {C["amber2"]}; border-radius:2px; padding:1px 8px; font-size:11px; font-weight:700; font-family:monospace;">{n_warn} WARNING</div>' if n_warn > 0 else ''}
+  <div style="font-size:12px;">{correlated_note}</div>
 </div>
-<style>@keyframes blink {{ 0%,100% {{ opacity:1; }} 50% {{ opacity:0.15; }} }}</style>
 """, unsafe_allow_html=True)
 
     if not groups:
@@ -657,21 +668,21 @@ def _alerts(db: DatabaseManager) -> None:
             age   = _age(a.get("created_at"))
             rows_html += f"""
 <div style="background:linear-gradient(135deg,{C['surface']},{bg});
-     border:1px solid {color}; border-left:3px solid {color};
+     border:1px solid {C['border']}; border-top:2px solid {color};
      border-radius:4px; padding:12px 16px; margin:0 24px 6px;">
   <div style="display:flex; justify-content:space-between; align-items:flex-start;">
     <div style="flex:1;">
       <div style="display:flex; align-items:center; gap:6px; margin-bottom:5px;">
         <span style="background:{bg2}; color:{color}; border:1px solid {color};
-             border-radius:2px; padding:1px 7px; font-size:8px; font-weight:700;
+             border-radius:2px; padding:1px 7px; font-size:10px; font-weight:700;
              letter-spacing:0.12em; font-family:'JetBrains Mono',monospace;">{cat}</span>
-        <span style="color:{color}; font-size:8px; font-weight:700; letter-spacing:0.12em;
+        <span style="color:{color}; font-size:10px; font-weight:700; letter-spacing:0.12em;
              font-family:'JetBrains Mono',monospace;">{sev.upper()}</span>
       </div>
       <div style="color:{C['text']}; font-size:13px; font-weight:600; margin-bottom:3px;">{title}</div>
       <div style="color:{C['text2']}; font-size:11px; line-height:1.5;">{msg}</div>
     </div>
-    <div style="color:{C['text3']}; font-size:9px; margin-left:14px; flex-shrink:0;
+    <div style="color:{C['text3']}; font-size:11px; margin-left:14px; flex-shrink:0;
          font-family:'JetBrains Mono',monospace;">{age}</div>
   </div>
 </div>
@@ -688,28 +699,28 @@ def _alerts(db: DatabaseManager) -> None:
     <div style="display:flex; justify-content:space-between; align-items:flex-start;
          padding:6px 0; border-top:1px solid {C['border']};">
       <div style="flex:1;">
-        <span style="color:{a_color}; font-size:8px; font-weight:700; letter-spacing:0.1em;
+        <span style="color:{a_color}; font-size:10px; font-weight:700; letter-spacing:0.1em;
              font-family:'JetBrains Mono',monospace;">{a['severity'].upper()}</span>
         <span style="color:{C['text']}; font-size:12px; font-weight:600; margin-left:6px;">{_esc(a.get('title') or '')}</span>
-        <div style="color:{C['text2']}; font-size:10px; margin-top:2px; padding-left:2px;">{_esc(a.get('message') or '')}</div>
+        <div style="color:{C['text2']}; font-size:12px; margin-top:2px; padding-left:2px;">{_esc(a.get('message') or '')}</div>
       </div>
-      <div style="color:{C['text3']}; font-size:9px; margin-left:10px; flex-shrink:0;
+      <div style="color:{C['text3']}; font-size:11px; margin-left:10px; flex-shrink:0;
            font-family:'JetBrains Mono',monospace;">{_age(a.get('created_at'))}</div>
     </div>"""
 
         rows_html += f"""
 <div style="background:linear-gradient(135deg,{C['surface']},{bg});
-     border:1px solid {color}; border-left:3px solid {color};
+     border:1px solid {C['border']}; border-top:2px solid {color};
      border-radius:4px; padding:12px 16px; margin:0 24px 8px;">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
     <div style="display:flex; align-items:center; gap:8px;">
       <span style="background:{bg2}; color:{color}; border:1px solid {color};
-           border-radius:2px; padding:1px 7px; font-size:8px; font-weight:700;
+           border-radius:2px; padding:1px 7px; font-size:10px; font-weight:700;
            letter-spacing:0.12em; font-family:'JetBrains Mono',monospace;">INCIDENTE</span>
       <span style="color:{C['text']}; font-size:13px; font-weight:700;">{entity_label}</span>
-      <span style="color:{color}; font-size:10px; font-weight:700;">{g['count']} alertas correlacionados</span>
+      <span style="color:{color}; font-size:12px; font-weight:700;">{g['count']} alertas correlacionados</span>
     </div>
-    <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">{newest_age}</div>
+    <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">{newest_age}</div>
   </div>
   {sub_html.strip()}
 </div>
@@ -725,10 +736,10 @@ def _footer() -> None:
 <div style="margin:0 24px; background:{C['surface']}; border:1px solid {C['border']};
      border-radius:4px; padding:8px 14px;
      display:flex; align-items:center; justify-content:space-between;">
-  <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;
+  <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;
        text-transform:uppercase; letter-spacing:0.14em;">
     NOC v3.0 · UDM-Pro · UniFi Intelligence Hub</div>
-  <div style="color:{C['text3']}; font-size:9px; font-family:'JetBrains Mono',monospace;">
+  <div style="color:{C['text3']}; font-size:11px; font-family:'JetBrains Mono',monospace;">
     FOMENTO DO BRASIL · AUTO-REFRESH {_REFRESH}s</div>
 </div>
 <div style="height:12px;"></div>

@@ -4,14 +4,13 @@ Infrastructure page — AP stats, hardware health, speedtest, port stats, rogue 
 from __future__ import annotations
 
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
-    alert_card, fmt_bytes_rate, fmt_uptime, fmt_bytes,
-    metric_card, plotly_dark_layout, section_header, format_datetime, esc,
+    fmt_bytes_rate, fmt_uptime, fmt_bytes,
+    metric_card, plotly_dark_layout, section_header, esc,
     mini_stat,
 )
 
@@ -497,69 +496,6 @@ def _render_client_distribution(ap_df: pd.DataFrame) -> None:
     })
     fig.update_layout(**layout)
     st.plotly_chart(fig, width="stretch")
-
-
-# ------------------------------------------------------------------
-# Rogue APs section
-# ------------------------------------------------------------------
-
-def _render_rogue_aps(rogue_df: pd.DataFrame) -> None:
-    st.markdown(section_header("APs Vizinhos Detectados", "Redes detectadas pelos APs gerenciados", "📻"), unsafe_allow_html=True)
-
-    if rogue_df.empty:
-        st.markdown(
-            '<div style="background:rgba(63,185,80,0.08); border:1px solid #3fb950; border-radius:10px; padding:14px 18px; color:#3fb950; font-size:13px; font-weight:600;">✅ Nenhum AP rogue/vizinho detectado.</div>',
-            unsafe_allow_html=True,
-        )
-        return
-
-    rogue_count  = rogue_df["is_rogue"].sum() if "is_rogue" in rogue_df.columns else 0
-    neighbor_cnt = len(rogue_df) - rogue_count
-
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown(
-            metric_card("APs Rogues", str(int(rogue_count)),
-                        "Detectados como rogue", "⚠️", "#ff7b72"),
-            unsafe_allow_html=True,
-        )
-    with c2:
-        st.markdown(
-            metric_card("APs Vizinhos", str(int(neighbor_cnt)),
-                        "Redes adjacentes", "📡", "#ffa657"),
-            unsafe_allow_html=True,
-        )
-
-    display = rogue_df.copy()
-    display["Rogue"] = display["is_rogue"].apply(lambda v: "⚠️ Sim" if v else "Vizinho")
-    display["Sinal"] = display["signal"].apply(
-        lambda s: f"{s} dBm" if s is not None else "—"
-    )
-    display["Detectado Por"] = display["ap_mac"].fillna("—")
-    display["1ª Detecção"] = (
-        pd.to_datetime(display["first_seen"], errors="coerce")
-        .dt.tz_localize("UTC").dt.tz_convert("America/Fortaleza")
-        .dt.strftime("%d/%m %H:%M").fillna("—")
-    )
-    display["Última Vez"] = (
-        pd.to_datetime(display["last_seen"], errors="coerce")
-        .dt.tz_localize("UTC").dt.tz_convert("America/Fortaleza")
-        .dt.strftime("%d/%m %H:%M").fillna("—")
-    )
-
-    st.dataframe(
-        display[[
-            "Rogue", "ssid", "bssid", "channel", "Sinal",
-            "security", "Detectado Por", "1ª Detecção", "Última Vez"
-        ]].rename(columns={
-            "ssid":     "SSID",
-            "bssid":    "BSSID",
-            "channel":  "Canal",
-            "security": "Segurança",
-        }),
-        width="stretch",
-        hide_index=True,
-    )
 
 
 # ------------------------------------------------------------------

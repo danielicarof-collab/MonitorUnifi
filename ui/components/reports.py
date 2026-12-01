@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import io
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")  # non-interactive backend for server rendering
@@ -369,7 +369,6 @@ def render(db: DatabaseManager) -> None:
         with st.spinner("Gerando relatório PDF…"):
             try:
                 pdf_bytes = generate_pdf(db, int(year), int(month))
-                import calendar
                 filename = f"unifi_report_{year}_{month:02d}.pdf"
                 st.download_button(
                     label=f"📥 Baixar {filename}",

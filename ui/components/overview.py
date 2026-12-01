@@ -3,7 +3,7 @@ Visão Geral — WAN, KPIs, distribuição de dispositivos, largura de banda, te
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -13,9 +13,9 @@ from src.database_manager import DatabaseManager
 from ui.components.theme import (
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes, fmt_bytes_rate, fmt_uptime,
-    plotly_dark_layout, metric_card, section_header,
-    format_datetime, format_number, latency_color, freshness_badge, esc,
-    wan_card,
+    plotly_dark_layout,
+    format_datetime, latency_color, freshness_badge, esc,
+    wan_card, metric_card,
 )
 
 # ── Palette (matches NOC) ─────────────────────────────────────────────────────
@@ -27,7 +27,7 @@ _C = {
     "border2": "#253047",
     "text":    "#cdd9e5",
     "text2":   "#8b949e",
-    "text3":   "#4b5563",
+    "text3":   "#7d8798",
     "green":   "#2ea043",
     "green2":  "#3fb950",
     "amber":   "#d29922",
@@ -109,27 +109,13 @@ def _section(label: str, sub: str = "", accent: str = None) -> None:
 """, unsafe_allow_html=True)
 
 
-def _kpi_card(label: str, value: str, sub: str, color: str, sub_color: str = None) -> str:
-    sc = sub_color or _C["text3"]
-    return f"""
-<div style="background:{_C['surface']}; border:1px solid {_C['border']};
-     border-top:2px solid {color}; border-radius:4px; padding:14px 16px;">
-  <div style="color:{_C['text3']}; font-size:8px; font-weight:700; text-transform:uppercase;
-       letter-spacing:0.16em; font-family:'JetBrains Mono',monospace; margin-bottom:6px;">{label}</div>
-  <div style="color:{color}; font-size:26px; font-weight:800; line-height:1;
-       font-family:'JetBrains Mono',monospace;">{value}</div>
-  <div style="color:{sc}; font-size:9px; margin-top:5px;
-       font-family:'JetBrains Mono',monospace;">{sub}</div>
-</div>"""
-
-
 # ── WAN ───────────────────────────────────────────────────────────────────────
 
 def _render_wan(wan_df: pd.DataFrame) -> None:
     _section("WAN LINKS", "Real-time connectivity status", _C["blue"])
 
     if wan_df.empty:
-        st.info("No WAN data collected yet.")
+        st.info("Nenhum dado de WAN coletado ainda.")
         return
 
     cols = st.columns(len(wan_df))
@@ -146,19 +132,22 @@ def _render_wan(wan_df: pd.DataFrame) -> None:
         fresh    = freshness_badge(ts, warn_minutes=5)
         iface    = row.get("interface","WAN")
         ip_s     = row.get("wan_ip") or "—"
+        avail    = row.get("availability")
+        avail_v  = float(avail) if pd.notna(avail) else None
 
         with col:
             st.markdown(
                 wan_card(
-                    interface   = iface,
-                    ip          = ip_s,
-                    status      = is_ok,
-                    latency     = lat_str,
-                    uptime      = upt_s,
-                    rx          = rx_s,
-                    tx          = tx_s,
-                    lat_color   = lc,
-                    fresh_badge = fresh,
+                    interface    = iface,
+                    ip           = ip_s,
+                    status       = is_ok,
+                    latency      = lat_str,
+                    uptime       = upt_s,
+                    rx           = rx_s,
+                    tx           = tx_s,
+                    lat_color    = lc,
+                    fresh_badge  = fresh,
+                    availability = avail_v,
                 ),
                 unsafe_allow_html=True,
             )
@@ -183,23 +172,23 @@ def _render_system_bar(db: DatabaseManager) -> None:
     tx = monthly.get("tx_bytes", 0)
 
     if vpn_df.empty:
-        vpn_val, vpn_sub, vpn_color = "—", "No data", _C["text3"]
+        vpn_val, vpn_sub, vpn_color = "—", "Sem dados", _C["text3"]
     else:
         n_up    = int((vpn_df["status"] == "running").sum())
         n_total = len(vpn_df)
         vpn_val   = f"{n_up}/{n_total}"
-        vpn_sub   = "tunnels online"
+        vpn_sub   = "túneis online"
         vpn_color = _C["green2"] if n_up == n_total else (_C["amber2"] if n_up > 0 else _C["red2"])
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.markdown(_kpi_card("SYSTEM UPTIME", fmt_uptime(uptime_sec), "UDM-Pro", _C["blue2"]), unsafe_allow_html=True)
+        st.markdown(metric_card("Uptime do Sistema", fmt_uptime(uptime_sec), "UDM-Pro", "🖥️", _C["blue2"]), unsafe_allow_html=True)
     with c2:
-        st.markdown(_kpi_card("MONTHLY RX", fmt_bytes(rx), f"{month_pct}% of month elapsed", _C["green2"]), unsafe_allow_html=True)
+        st.markdown(metric_card("Download Mensal", fmt_bytes(rx), f"{month_pct}% do mês decorrido", "⬇️", _C["green2"]), unsafe_allow_html=True)
     with c3:
-        st.markdown(_kpi_card("MONTHLY TOTAL", fmt_bytes(rx + tx), f"Day {days_elapsed}/{days_in_month}", _C["blue2"]), unsafe_allow_html=True)
+        st.markdown(metric_card("Total Mensal", fmt_bytes(rx + tx), f"Dia {days_elapsed}/{days_in_month}", "📊", _C["blue2"]), unsafe_allow_html=True)
     with c4:
-        st.markdown(_kpi_card("VPN IPSEC", vpn_val, vpn_sub, vpn_color), unsafe_allow_html=True)
+        st.markdown(metric_card("VPN IPSec", vpn_val, vpn_sub, "🔒", vpn_color), unsafe_allow_html=True)
 
     if not vpn_df.empty:
         vpn_rows = []
@@ -233,7 +222,7 @@ def _render_system_bar(db: DatabaseManager) -> None:
                         age_s = (datetime.utcnow() - ts).total_seconds()
                         age_m = int(age_s // 60)
                         upt_label = f"DOWN {age_m}m ago"
-                    except:
+                    except (TypeError, ValueError):
                         upt_label = "DOWN"
                 else:
                     upt_label = "DOWN"
@@ -266,22 +255,22 @@ def _render_kpis(stats: dict) -> None:
 
     c1, c2, c3, c4, c5 = st.columns(5)
     kpis = [
-        (c1, "FIREWALL BLOCKS",  stats.get("total_blocks",0),       "Traffic rules + firewall", _C["red2"]),
-        (c2, "UNIQUE VIOLATORS", stats.get("unique_violators",0),    "Distinct source IPs",      _C["amber2"]),
-        (c3, "IPS THREATS",      stats.get("total_threats",0),       "IDS/IPS events",           _C["amber"]),
-        (c4, "SUSPICIOUS",       stats.get("suspicious_devices",0),  "Audit engine",             _C["red2"] if stats.get("suspicious_devices",0) > 0 else _C["text3"]),
-        (c5, "ONLINE NOW",       stats.get("online_devices",0),      "Snapshot ≤5 min",          _C["green2"]),
+        (c1, "Bloqueios de Firewall", stats.get("total_blocks",0),      "Regras de tráfego + firewall", "🚫", _C["red2"]),
+        (c2, "Infratores Únicos",     stats.get("unique_violators",0),  "IPs de origem distintos",      "🎯", _C["amber2"]),
+        (c3, "Ameaças IPS",           stats.get("total_threats",0),     "Eventos IDS/IPS",              "⚠️", _C["amber"]),
+        (c4, "Suspeitos",             stats.get("suspicious_devices",0),"Motor de auditoria",           "🔍", _C["red2"] if stats.get("suspicious_devices",0) > 0 else _C["text3"]),
+        (c5, "Online Agora",          stats.get("online_devices",0),    "Snapshot ≤5 min",              "📶", _C["green2"]),
     ]
-    for col, label, val, sub, color in kpis:
+    for col, label, val, sub, icon, color in kpis:
         with col:
-            st.markdown(_kpi_card(label, str(val), sub, color), unsafe_allow_html=True)
+            st.markdown(metric_card(label, str(val), sub, icon, color), unsafe_allow_html=True)
 
 
 # ── Device donut ──────────────────────────────────────────────────────────────
 
 def _render_device_donut(type_df: pd.DataFrame) -> None:
     if type_df.empty:
-        st.info("No device classification data yet.")
+        st.info("Nenhum dado de classificação de dispositivos ainda.")
         return
 
     df     = type_df.copy()
@@ -320,7 +309,7 @@ def _render_device_donut(type_df: pd.DataFrame) -> None:
 
 def _render_top_bandwidth(bw_df: pd.DataFrame) -> None:
     if bw_df.empty:
-        st.info("No bandwidth data. Run the collector.")
+        st.info("Sem dados de largura de banda. Execute o coletor.")
         return
 
     df = bw_df.copy()
@@ -358,7 +347,7 @@ def _render_top_bandwidth(bw_df: pd.DataFrame) -> None:
 
 def _render_wan_trend(df: pd.DataFrame) -> None:
     if df.empty:
-        st.info("No WAN throughput history yet.")
+        st.info("Nenhum histórico de throughput WAN ainda.")
         return
 
     df = df.copy()
@@ -401,7 +390,7 @@ def _render_uptime_gauge(db: DatabaseManager) -> None:
     _section(f"WAN AVAILABILITY — {now.strftime('%B %Y').upper()}", "Based on collected snapshots", _C["green"])
 
     if pct is None:
-        st.info("Insufficient data for this month.")
+        st.info("Dados insuficientes para este mês.")
         return
 
     bar_color = _C["green2"] if pct >= 99 else (_C["amber2"] if pct >= 95 else _C["red2"])
@@ -412,7 +401,7 @@ def _render_uptime_gauge(db: DatabaseManager) -> None:
             mode="gauge+number", value=pct,
             number={"suffix": "%", "font": {"size": 34, "color": "#cdd9e5"}},
             gauge={
-                "axis":        {"range": [0, 100], "tickcolor": "#4b5563"},
+                "axis":        {"range": [0, 100], "tickcolor": "#7d8798"},
                 "bar":         {"color": bar_color},
                 "bgcolor":     _C["surface"],
                 "bordercolor": _C["border"],

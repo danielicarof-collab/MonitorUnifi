@@ -85,6 +85,28 @@ class DatabaseManager:
             # v9 — correlação de alertas por entidade (MAC de AP, interface WAN, túnel VPN...)
             "ALTER TABLE alerts ADD COLUMN entity VARCHAR(255)",
             "ALTER TABLE alerts ADD COLUMN entity_label VARCHAR(255)",
+            # v10 — remove 12 indices duplicados/redundantes (auditoria 2026-09-04): 4 duplicatas
+            # exatas de indice single-column, e 8 indices single-column ja cobertos como prefixo
+            # de um indice composto existente na mesma tabela. Custo real era so overhead de
+            # escrita (indice extra a manter a cada INSERT), sem ganho de leitura. Os modelos em
+            # models.py ja foram atualizados para declarar so o indice que sobrevive; os DROPs
+            # abaixo removem a versao redundante que ja existia fisicamente em bancos existentes.
+            "DROP INDEX IF EXISTS ix_tf_ts",
+            "DROP INDEX IF EXISTS ix_ds_ts",
+            "DROP INDEX IF EXISTS ix_speedtest_ts",
+            "DROP INDEX IF EXISTS ix_ai_created",
+            "DROP INDEX IF EXISTS ix_ap_stats_mac",
+            "DROP INDEX IF EXISTS ix_device_stats_device_mac",
+            "DROP INDEX IF EXISTS ix_client_snapshots_client_mac",
+            "DROP INDEX IF EXISTS ix_firewall_blocks_client_mac",
+            "DROP INDEX IF EXISTS ix_port_stats_device_mac",
+            "DROP INDEX IF EXISTS ix_network_stats_network_name",
+            "DROP INDEX IF EXISTS ix_wan_throughput_timestamp",
+            "DROP INDEX IF EXISTS ix_rogue_ap_sightings_bssid",
+            # v11 — availability (%) por interface WAN, capturado de uptime_stats.<IFACE>.availability
+            # (achado de 2026-09-04: WAN2/Alares mostrou 93,5% de disponibilidade real com status='ok',
+            # sinal de qualidade que não existia na tabela até aqui).
+            "ALTER TABLE wan_status ADD COLUMN availability FLOAT",
         ]
         with self._engine.connect() as conn:
             for sql in migrations:
@@ -135,14 +157,15 @@ class DatabaseManager:
     def insert_wan_status(self, data: Dict[str, Any]) -> None:
         with self._session() as sess:
             rec = WANStatus(
-                interface  = data.get("interface", "WAN"),
-                status     = data.get("status", "unknown"),
-                uptime     = data.get("uptime"),
-                latency_ms = data.get("latency"),
-                rx_bytes   = data.get("rx_bytes"),
-                tx_bytes   = data.get("tx_bytes"),
-                wan_ip     = data.get("wan_ip"),
-                timestamp  = data.get("timestamp", datetime.utcnow()),
+                interface    = data.get("interface", "WAN"),
+                status       = data.get("status", "unknown"),
+                uptime       = data.get("uptime"),
+                latency_ms   = data.get("latency"),
+                rx_bytes     = data.get("rx_bytes"),
+                tx_bytes     = data.get("tx_bytes"),
+                wan_ip       = data.get("wan_ip"),
+                availability = data.get("availability"),
+                timestamp    = data.get("timestamp", datetime.utcnow()),
             )
             sess.add(rec)
             sess.commit()
@@ -213,9 +236,19 @@ class DatabaseManager:
                 sess.rollback()
                 return False
 
-    def insert_dpi_snapshot(self, records: List[Dict[str, Any]]) -> None:
+    def insert_dpi_snapshot(
+        self, records: List[Dict[str, Any]], timestamp: Optional[datetime] = None
+    ) -> None:
+        """
+        Grava um lote de DPI. Com `timestamp` (bucket horário da v2), o bucket é
+        substituído por inteiro — regravar a mesma hora é idempotente.
+        """
         with self._session() as sess:
-            ts = datetime.utcnow()
+            ts = timestamp or datetime.utcnow()
+            if timestamp is not None:
+                sess.query(DPITraffic).filter(DPITraffic.timestamp == ts).delete(
+                    synchronize_session=False
+                )
             for r in records:
                 sess.add(DPITraffic(
                     timestamp   = ts,
@@ -908,14 +941,15 @@ class DatabaseManager:
         if not rows:
             return pd.DataFrame()
         return pd.DataFrame([{
-            "interface":   r.interface,
-            "status":      r.status,
-            "latency_ms":  r.latency_ms,
-            "uptime":      r.uptime,
-            "wan_ip":      r.wan_ip,
-            "rx_bytes":    r.rx_bytes,
-            "tx_bytes":    r.tx_bytes,
-            "timestamp":   r.timestamp,
+            "interface":    r.interface,
+            "status":       r.status,
+            "latency_ms":   r.latency_ms,
+            "uptime":       r.uptime,
+            "wan_ip":       r.wan_ip,
+            "rx_bytes":     r.rx_bytes,
+            "tx_bytes":     r.tx_bytes,
+            "availability": r.availability,
+            "timestamp":    r.timestamp,
         } for r in rows])
 
     def get_top_threats(self, days: int = 30, limit: int = 10) -> pd.DataFrame:
@@ -1353,6 +1387,12 @@ class DatabaseManager:
         """Salva o timestamp (Unix ms) do evento mais recente coletado."""
         self.upsert_state("last_syslog_ts_ms", str(ts_ms))
 
+    def get_state(self, key: str) -> Optional[str]:
+        """Retorna o valor bruto salvo em collection_state para `key`, ou None."""
+        with self._session() as sess:
+            row = sess.query(CollectionState).filter_by(key=key).first()
+            return row.value if row else None
+
     def upsert_state(self, key: str, value: str) -> None:
         """Salva ou atualiza um par chave-valor em collection_state."""
         with self._session() as sess:
@@ -1643,17 +1683,24 @@ class DatabaseManager:
     def get_blocks_hourly(self, hours: int = 12) -> List[int]:
         """Bloqueios de firewall por hora, últimas N horas (mais antigo primeiro) — pra sparkline."""
         since = datetime.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours - 1)
+        # GROUP BY no SQL em vez de trazer cada linha e fazer o bucket em Python —
+        # mesmo resultado, menos dado trafegado entre o DB e o processo.
+        bucket_expr = func.strftime(
+            "%Y-%m-%d %H:00:00",
+            FirewallBlock.timestamp,
+        )
         with self._session() as sess:
             rows = (
-                sess.query(FirewallBlock.timestamp)
+                sess.query(bucket_expr.label("bucket"), func.count().label("cnt"))
                 .filter(FirewallBlock.timestamp >= since)
+                .group_by("bucket")
                 .all()
             )
-        buckets = [0] * hours
-        for (ts,) in rows:
-            idx = int((ts - since).total_seconds() // 3600)
-            if 0 <= idx < hours:
-                buckets[idx] += 1
+        counts = {bucket: cnt for bucket, cnt in rows}
+        buckets = []
+        for i in range(hours):
+            bucket_dt = since + timedelta(hours=i)
+            buckets.append(counts.get(bucket_dt.strftime("%Y-%m-%d %H:00:00"), 0))
         return buckets
 
     def get_wan_latency_history(self, hours: int = 24) -> pd.DataFrame:
@@ -2462,6 +2509,16 @@ class DatabaseManager:
             (NetworkStat,    "timestamp", days),
             (APStat,         "timestamp", 30),   # 1.5K/dia
             (VPNStatus,      "timestamp", 30),   # 2.7K/dia — histórico mensal suficiente
+            # Adicionadas na auditoria de 2026-09-04 — estavam sem retenção nenhuma,
+            # crescendo sem limite (traffic_flows sozinha já tinha 2,3M linhas / 1,1GB de banco).
+            (TrafficFlow,       "timestamp",   14),   # amostra de tráfego recente, não exaustiva (ver docstring do model)
+            (DPITraffic,        "timestamp",   30),
+            (Threat,            "timestamp",   days),
+            (RogueAPSighting,   "timestamp",   30),
+            (SpeedtestResult,   "timestamp",   180),  # 1/semana — volume baixo, mantém histórico maior
+            (WANThroughput,     "timestamp",   180),  # relatórios mensais dependem de alguns meses de histórico
+            (DashboardStat,     "timestamp",   180),  # idem — usado no relatório PDF mensal
+            (AgentInsight,      "created_at",  180),
         ]
         for model, ts_col, retention in high_freq:
             cutoff = now - timedelta(days=retention)
@@ -2477,12 +2534,68 @@ class DatabaseManager:
                         results[model.__tablename__] = deleted
             except Exception as exc:
                 logger.warning("Retention error on {}: {}", model.__tablename__, exc)
+
+        # RogueAP não é uma tabela append-only (upsert por bssid) — retenção por
+        # last_seen em vez de timestamp de inserção, e bem mais longa (90 dias):
+        # um vizinho de RF que sumiu há 3 meses não tem mais valor de triangulação.
+        try:
+            cutoff_rogue = now - timedelta(days=90)
+            with self._session() as sess:
+                deleted = (
+                    sess.query(RogueAP)
+                    .filter(RogueAP.last_seen < cutoff_rogue)
+                    .delete(synchronize_session=False)
+                )
+                sess.commit()
+                if deleted:
+                    results[RogueAP.__tablename__] = deleted
+        except Exception as exc:
+            logger.warning("Retention error on {}: {}", RogueAP.__tablename__, exc)
+
+        # Alerts: NUNCA apagar um alerta ativo (is_active=True), mesmo antigo — é
+        # exatamente o tipo de dado que a auditoria de 2026-09-04 mostrou que não
+        # pode desaparecer silenciosamente. Só remove alertas já RESOLVIDOS e com
+        # resolved_at antigo — histórico de auditoria de curto prazo é suficiente.
+        try:
+            cutoff_alert = now - timedelta(days=180)
+            with self._session() as sess:
+                deleted = (
+                    sess.query(Alert)
+                    .filter(Alert.is_active.is_(False), Alert.resolved_at < cutoff_alert)
+                    .delete(synchronize_session=False)
+                )
+                sess.commit()
+                if deleted:
+                    results[Alert.__tablename__] = deleted
+        except Exception as exc:
+            logger.warning("Retention error on {}: {}", Alert.__tablename__, exc)
+
         if results:
             logger.info(
                 "Data retention aplicada: removidos {}",
                 {k: v for k, v in results.items()},
             )
         return results
+
+    def vacuum_database(self) -> None:
+        """
+        Recupera espaço em disco depois da retenção (SQLite não devolve espaço após
+        DELETE sem VACUUM — o arquivo só cresce). Roda fora da transação normal
+        (VACUUM não pode rodar dentro de uma transação aberta) e só faz sentido para
+        SQLite; PostgreSQL usa autovacuum próprio, então é pulado nesse caso.
+        """
+        if not str(self._engine.url).startswith("sqlite"):
+            return
+        try:
+            started = datetime.utcnow()
+            # AUTOCOMMIT é obrigatório aqui — VACUUM não pode rodar dentro de uma
+            # transação aberta (SQLAlchemy abre uma implícita por padrão).
+            with self._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text("VACUUM"))
+            elapsed = (datetime.utcnow() - started).total_seconds()
+            logger.info("VACUUM concluído em {:.1f}s", elapsed)
+        except Exception as exc:
+            logger.warning("VACUUM falhou (não crítico, tenta de novo no próximo ciclo agendado): {}", exc)
 
     def get_port_forwards(self) -> pd.DataFrame:
         with self._session() as sess:

@@ -208,7 +208,7 @@ def metric_card(
            text-transform:uppercase; letter-spacing:0.08em; margin-bottom:6px;">{title}</div>
       <div style="color:#e6edf3; font-size:24px; font-weight:700; line-height:1.1;
            white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{value}{trend_html}</div>
-      <div style="color:#6b7280; font-size:11px; margin-top:4px;">{subtitle}</div>
+      <div style="color:#8b95a5; font-size:11px; margin-top:4px;">{subtitle}</div>
     </div>
     <div style="font-size:28px; opacity:0.35; margin-left:12px; flex-shrink:0;">{icon}</div>
   </div>
@@ -232,7 +232,7 @@ def mini_stat(
     padding  = "6px 8px" if compact else "10px"
     lbl_size = 9 if compact else 10
     return f"""<div style="background:#0d1117; {border_css}border-radius:{radius}px; padding:{padding}; text-align:center;">
-  <div style="color:#6b7280; font-size:{lbl_size}px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:{2 if compact else 4}px;">{label}</div>
+  <div style="color:#8b95a5; font-size:{lbl_size}px; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:{2 if compact else 4}px;">{label}</div>
   <div style="color:{color}; font-size:{size}px; font-weight:700;">{value}</div>
 </div>"""
 
@@ -247,11 +247,27 @@ def wan_card(
     tx: str,
     lat_color: str = "#e6edf3",
     fresh_badge: str = "",
+    availability: float | None = None,
 ) -> str:
     interface, ip, uptime = esc(interface), esc(ip), esc(uptime)
     color  = "#3fb950" if status else "#ff7b72"
     badge  = "● ONLINE" if status else "✕ OFFLINE"
     bg     = "rgba(63,185,80,0.05)" if status else "rgba(255,123,114,0.05)"
+    # Qualidade real do link (% de sondas de ping com sucesso) — distinto do status
+    # up/down: um link pode estar "ok" e ainda perder pacote de forma real.
+    if availability is None:
+        avail_html = ""
+    else:
+        if availability < 95.0:
+            avail_color = "#ff7b72"
+        elif availability < 99.0:
+            avail_color = "#ffa657"
+        else:
+            avail_color = "#7d8798"
+        avail_html = (
+            f'<div style="color:{avail_color}; font-size:11px;">'
+            f'📶 Qualidade: {availability:.1f}%</div>'
+        )
     return f"""
 <div style="background:linear-gradient(135deg,#161b22 0%,{bg} 100%);
      border:1px solid #21262d; border-top:3px solid {color};
@@ -271,7 +287,10 @@ def wan_card(
     {mini_stat("⬇ Download", rx, "#58a6ff", size=13)}
     {mini_stat("⬆ Upload", tx, "#3fb950", size=13)}
   </div>
-  <div style="color:#4b5563; font-size:11px; margin-top:8px;">⏱ Uptime: {uptime}</div>
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
+    <div style="color:#7d8798; font-size:11px;">⏱ Uptime: {uptime}</div>
+    {avail_html}
+  </div>
 </div>
 """
 
@@ -279,7 +298,7 @@ def wan_card(
 def section_header(title: str, subtitle: str = "", icon: str = "") -> str:
     title, subtitle, icon = esc(title), esc(subtitle), esc(icon)
     icon_html = f'<span style="margin-right:10px;">{icon}</span>' if icon else ""
-    sub_html  = f'<div style="color:#6b7280; font-size:12px; margin-top:2px;">{subtitle}</div>' if subtitle else ""
+    sub_html  = f'<div style="color:#8b95a5; font-size:12px; margin-top:2px;">{subtitle}</div>' if subtitle else ""
     return f"""
 <div style="margin:16px 0 12px; padding-bottom:10px; border-bottom:1px solid #21262d;">
   <div style="color:#c9d1d9; font-size:16px; font-weight:700;">{icon_html}{title}</div>
@@ -311,41 +330,9 @@ def alert_card(
 """
 
 
-def device_chip(label: str, color: str = "#3b82f6") -> str:
-    label = esc(label)
-    return (
-        f'<span style="background:rgba({_hex_to_rgb(color)},0.12); '
-        f'color:{color}; border:1px solid {color}; '
-        f'border-radius:20px; padding:2px 10px; font-size:11px; font-weight:600; '
-        f'display:inline-block; margin:2px;">{label}</span>'
-    )
-
-
-def _hex_to_rgb(hex_color: str) -> str:
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return "88,166,255"
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return f"{r},{g},{b}"
-
-
-def status_badge(online: bool) -> str:
-    if online:
-        return (
-            '<span style="background:rgba(63,185,80,0.12); color:#3fb950; '
-            'border:1px solid #3fb950; border-radius:20px; padding:3px 12px; '
-            'font-size:11px; font-weight:600;">● Online</span>'
-        )
-    return (
-        '<span style="background:rgba(255,123,114,0.12); color:#ff7b72; '
-        'border:1px solid #ff7b72; border-radius:20px; padding:3px 12px; '
-        'font-size:11px; font-weight:600;">● Offline</span>'
-    )
-
-
 def signal_bar(rssi: int | None) -> str:
     if rssi is None:
-        return '<span style="color:#4b5563;">—</span>'
+        return '<span style="color:#7d8798;">—</span>'
     if rssi >= -50:
         color, label, bars = "#3fb950", "Excelente", 4
     elif rssi >= -65:
@@ -359,7 +346,7 @@ def signal_bar(rssi: int | None) -> str:
     return (
         f'<span style="color:{color}; font-size:12px;" title="{rssi} dBm — {label}">'
         f'{filled}<span style="color:#2d333b;">{empty}</span>'
-        f' <span style="font-size:11px; color:#6b7280;">{rssi} dBm</span></span>'
+        f' <span style="font-size:11px; color:#8b95a5;">{rssi} dBm</span></span>'
     )
 
 
@@ -371,7 +358,7 @@ def info_box(icon: str, title: str, description: str, color: str = "#58a6ff") ->
      border:1px solid #21262d; border-top:3px solid {color};
      border-radius:12px; padding:16px 18px; margin-bottom:8px;">
   <div style="color:{color}; font-size:13px; font-weight:700; margin-bottom:4px;">{icon} {title}</div>
-  <div style="color:#6b7280; font-size:11px;">{description}</div>
+  <div style="color:#8b95a5; font-size:11px;">{description}</div>
 </div>
 """
 
@@ -383,19 +370,6 @@ def thin_bar(pct: int | float, color: str, bg: str = "#21262d", height: int = 4)
         f'<div style="background:{bg}; border-radius:{height-1}px; height:{height}px; overflow:hidden;">'
         f'<div style="width:{pct:.0f}%; background:{color}; height:100%; border-radius:{height-1}px;"></div></div>'
     )
-
-
-def progress_bar(value: int | float | None, max_val: int = 100, color: str = "#3b82f6") -> str:
-    if value is None:
-        return '<div style="color:#4b5563; font-size:11px;">—</div>'
-    pct = min(100, max(0, float(value) / max_val * 100))
-    return f"""
-<div style="background:#1f2937; border-radius:4px; height:6px; overflow:hidden; margin:4px 0;">
-  <div style="width:{pct:.0f}%; background:{color}; height:100%; border-radius:4px;
-       transition:width 0.3s ease;"></div>
-</div>
-<span style="color:#8b949e; font-size:11px;">{value:.1f}%</span>
-"""
 
 
 # ------------------------------------------------------------------

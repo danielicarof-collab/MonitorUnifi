@@ -82,6 +82,7 @@ class DataCollector:
             logger.debug("DPI enable attempt failed (non-critical): {}", exc)
         # Atualiza mapeamento de categorias DPI da API oficial
         self._api.get_dpi_categories()
+        self._api.get_dpi_applications()
 
     def collect_once(self) -> None:
         """Executa um ciclo completo de coleta."""
@@ -120,6 +121,10 @@ class DataCollector:
         schedule.every(1).hours.do(_agent.run_analysis, self._db)
         # Retenção de dados: uma vez por dia
         schedule.every().day.at("03:00").do(self._db.apply_data_retention, days=90)
+        # VACUUM semanal (domingo, depois da retenção) — SQLite não devolve espaço em
+        # disco após DELETE sem VACUUM; banco só crescia mesmo com retenção ativa
+        # (achado da auditoria de 2026-09-04, banco em 1,1GB).
+        schedule.every().sunday.at("04:00").do(self._db.vacuum_database)
         # Speedtest semanal: toda segunda às 06:00
         schedule.every().monday.at("06:00").do(self._trigger_speedtest)
         # Se speedtest não rodou nos últimos 7 dias, agendar para daqui 5min
@@ -251,6 +256,14 @@ class DataCollector:
             iface_uptime   = iface_stats.get("uptime")
             iface_downtime = iface_stats.get("downtime")
             has_iface_data = iface_uptime is not None or iface_downtime is not None
+            # % de sondas de ping bem-sucedidas na janela de monitoramento — sinal de
+            # QUALIDADE, distinto do status up/down. Um link pode ter status='ok' (uptime
+            # presente) e ainda assim estar perdendo pacote/instável — foi assim que o WAN2
+            # apareceu "ok" com só 93,5% de disponibilidade real (achado de 2026-09-04).
+            try:
+                availability = float(iface_stats["availability"]) if iface_stats.get("availability") is not None else None
+            except (TypeError, ValueError):
+                availability = None
 
             # Latência: monitors (uptime_stats) → www.latency → device
             latency = (
@@ -286,18 +299,19 @@ class DataCollector:
                 continue  # sem dados para esta interface (não configurada/adotada)
 
             logger.info(
-                "WAN {}: status={} uptime={}s latency={}ms ip={}",
-                iface_label, status, wan_uptime, latency, wan_ip,
+                "WAN {}: status={} uptime={}s latency={}ms ip={} availability={}",
+                iface_label, status, wan_uptime, latency, wan_ip, availability,
             )
 
             self._db.insert_wan_status({
-                "interface": iface_label,
-                "status":    status,
-                "uptime":    wan_uptime,
-                "latency":   latency,
-                "rx_bytes":  sub_data.get("rx_bytes-r") or dev_wan.get("rx_bytes-r"),
-                "tx_bytes":  sub_data.get("tx_bytes-r") or dev_wan.get("tx_bytes-r"),
-                "wan_ip":    wan_ip,
+                "interface":    iface_label,
+                "status":       status,
+                "uptime":       wan_uptime,
+                "latency":      latency,
+                "rx_bytes":     sub_data.get("rx_bytes-r") or dev_wan.get("rx_bytes-r"),
+                "tx_bytes":     sub_data.get("tx_bytes-r") or dev_wan.get("tx_bytes-r"),
+                "wan_ip":       wan_ip,
+                "availability": availability,
                 "timestamp": ts,
             })
             saved_ifaces.add(iface_label)
@@ -1016,13 +1030,27 @@ class DataCollector:
             if inserted:
                 logger.info("Traffic flows: {} novos (amostra de {} recebidos)", inserted, len(flows))
 
+    _DPI_V2_STATE_KEY = "dpi_v2_last_hour_ms"
+    _DPI_V2_BACKFILL_HOURS = 24
+    _DPI_V2_MAX_HOURS_PER_CYCLE = 6
+
     def _collect_dpi(self) -> None:
-        dpi_data = self._api.get_dpi_stats()
+        """
+        DPI por cliente/app. Fonte primária: v2 /traffic (UniFi OS 6.x); o legado
+        /stat/dpi só é usado se a v2 falhar. No UDM-Pro 6.0.19 o legado responde
+        [{}] e a tabela dpi_traffic ficou vazia sem nenhum log (bug 2026-09-16).
+        """
+        try:
+            if self._collect_dpi_v2():
+                return
+        except Exception as exc:
+            logger.warning("DPI v2 falhou, tentando legado /stat/dpi: {}", exc)
+
+        dpi_data = [d for d in (self._api.get_dpi_stats() or []) if d and d.get("mac")]
         if not dpi_data:
-            logger.debug(
-                "DPI: /stat/dpi retornou vazio. "
-                "Verifique se Deep Packet Inspection está habilitado em "
-                "UniFi → Settings → Traffic Management → DPI."
+            logger.warning(
+                "DPI: nenhuma fonte retornou dados (v2 /traffic indisponível e "
+                "/stat/dpi vazio). Verifique DPI em UniFi → Settings → Traffic Management."
             )
             return
 
@@ -1057,6 +1085,62 @@ class DataCollector:
             self._db.insert_dpi_snapshot(records)
             logger.info("DPI snapshot saved: {} entries para {} dispositivos",
                         len(records), len(dpi_data))
+
+    def _collect_dpi_v2(self) -> bool:
+        """
+        Grava DPI em buckets de 1h FECHADOS (timestamp = início da hora, UTC) via
+        v2 /traffic. Cursor em collection_state[_DPI_V2_STATE_KEY]; backfill de até
+        24h; no máx. 6 horas por ciclo. Re-gravar uma hora é idempotente (a hora é
+        substituída). Retorna False se a v2 não respondeu (caller tenta o legado).
+        """
+        H = 3_600_000
+        now_ms = int(time.time() * 1000)
+        # 5 min de folga após virar a hora para o UDM consolidar o bucket
+        last_closed_end = ((now_ms - 5 * 60_000) // H) * H
+        floor = last_closed_end - self._DPI_V2_BACKFILL_HOURS * H
+
+        raw = self._db.get_state(self._DPI_V2_STATE_KEY)
+        try:
+            cursor = int(raw) if raw else floor
+        except ValueError:
+            cursor = floor
+        cursor = max(cursor, floor)
+        if cursor >= last_closed_end:
+            return True  # em dia
+
+        # Catálogo de nomes de app: sem ele, gravaríamos "App x:y" para sempre
+        if not UniFiAPIClient.has_dpi_app_catalog() and not self._api.get_dpi_applications():
+            logger.warning("DPI v2: catálogo de apps indisponível — adiando coleta")
+            return True
+
+        hours_done = 0
+        while cursor < last_closed_end and hours_done < self._DPI_V2_MAX_HOURS_PER_CYCLE:
+            data = self._api.get_traffic_by_app(cursor, cursor + H)
+            if data is None:
+                return hours_done > 0
+            records: List[Dict] = []
+            for entry in data.get("client_usage_by_app") or []:
+                mac = ((entry.get("client") or {}).get("mac") or "").lower()
+                if not mac:
+                    continue
+                for u in entry.get("usage_by_app") or []:
+                    cat_id, app_id = u.get("category"), u.get("application")
+                    records.append({
+                        "client_mac":  mac,
+                        "category":    UniFiAPIClient.dpi_category_name(cat_id) if cat_id is not None else "Unknown",
+                        "application": UniFiAPIClient.dpi_app_name(cat_id, app_id) if app_id is not None else "",
+                        "rx_bytes":    int(u.get("bytes_received") or 0),
+                        "tx_bytes":    int(u.get("bytes_transmitted") or 0),
+                    })
+            bucket_ts = datetime.utcfromtimestamp(cursor / 1000)
+            self._db.insert_dpi_snapshot(records, timestamp=bucket_ts)
+            self._db.upsert_state(self._DPI_V2_STATE_KEY, str(cursor + H))
+            logger.info("DPI v2 [{} UTC]: {} entradas, {} clientes",
+                        bucket_ts.strftime("%Y-%m-%d %H:00"), len(records),
+                        len(data.get("client_usage_by_app") or []))
+            cursor += H
+            hours_done += 1
+        return True
 
     # ------------------------------------------------------------------
     # Utility
@@ -1451,9 +1535,16 @@ class DataCollector:
         # Hourly: mês inteiro (deduplicação ignora os que já existem)
         hourly = self._api.get_gateway_report("hourly", start_ts=start_ms, end_ts=end_ms)
         if not hourly:
-            logger.debug("WAN throughput: /stat/report/hourly.gw sem dados")
-        else:
-            _parse_buckets(hourly, "hourly")
+            # UniFi OS 6.x (UDM-Pro 6.0.19): todos os /stat/report/*.gw respondem []
+            # — wan_throughput ficou congelada desde 2026-10-22. Fonte alternativa:
+            # wan_activity do aggregated-dashboard (v2). monthly/daily legados são
+            # pulados porque também vêm vazios nesse firmware.
+            try:
+                self._collect_wan_throughput_v2()
+            except Exception as exc:
+                logger.warning("WAN throughput v2 falhou: {}", exc)
+            return
+        _parse_buckets(hourly, "hourly")
 
         # Monthly: bucket único do mês corrente (para totais rápidos)
         monthly = self._api.get_gateway_report("monthly", start_ts=start_ms, end_ts=end_ms)
@@ -1463,6 +1554,109 @@ class DataCollector:
         daily_start_ms = (end_ms - 7 * 86400 * 1000)
         daily = self._api.get_gateway_report("daily", start_ts=daily_start_ms, end_ts=end_ms)
         _parse_buckets(daily, "daily")
+
+    def _wan_activity_hourly(self) -> Dict[int, Dict[str, Dict[str, Any]]]:
+        """
+        Agrega aggregated-dashboard → wan_activity (buckets de 5min, ~24h) em horas
+        COMPLETAS (UTC). Retorna {hora_epoch_s: {grupo("WAN"/"WAN2"): agg}} onde agg =
+        rx/tx (bytes), lat_avgs/lat_min/lat_max, loss_pcts.
+
+        ATENÇÃO: avg_rx_rate_bps/avg_tx_rate_bps são BYTES/s apesar do nome (validado
+        2026-12-01: soma×passo bate <5% com o total DPI). Resposta cacheada por 50s
+        para servir throughput e dashboard_stats com uma única chamada por ciclo.
+        """
+        H = 3600
+        now = time.time()
+        cache = getattr(self, "_agg_dash_cache", None)
+        if cache and now - cache[0] < 50:
+            dash = cache[1]
+        else:
+            dash = self._api.get_aggregated_dashboard(history_seconds=86400)
+            self._agg_dash_cache = (now, dash)
+        groups = (((dash or {}).get("wan_activity") or {}).get("activity_by_network_group") or {})
+
+        def _sec(v: Any) -> int:
+            v = int(v)
+            return v // 1000 if v > 1_000_000_000_000 else v
+
+        acc: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        all_ts: List[int] = []
+        for gname, grp in groups.items():
+            hist = sorted((b for b in (grp or {}).get("history") or [] if b.get("timestamp") is not None),
+                          key=lambda x: x["timestamp"])
+            for i, b in enumerate(hist):
+                ts_s = _sec(b["timestamp"])
+                step = 300
+                if i + 1 < len(hist):
+                    d = _sec(hist[i + 1]["timestamp"]) - ts_s
+                    if 0 < d <= 900:
+                        step = d
+                all_ts.append(ts_s)
+                g = acc.setdefault(ts_s // H * H, {}).setdefault(gname, {
+                    "rx": 0.0, "tx": 0.0, "lat_avgs": [], "lat_min": None,
+                    "lat_max": None, "loss_pcts": [],
+                })
+                g["rx"] += float(b.get("avg_rx_rate_bps") or 0) * step
+                g["tx"] += float(b.get("avg_tx_rate_bps") or 0) * step
+                if b.get("avg_latency_ms") is not None:
+                    g["lat_avgs"].append(float(b["avg_latency_ms"]))
+                if b.get("min_latency_ms") is not None:
+                    v = float(b["min_latency_ms"])
+                    g["lat_min"] = v if g["lat_min"] is None else min(g["lat_min"], v)
+                if b.get("max_latency_ms") is not None:
+                    v = float(b["max_latency_ms"])
+                    g["lat_max"] = v if g["lat_max"] is None else max(g["lat_max"], v)
+                if b.get("avg_packet_loss_pct") is not None:
+                    g["loss_pcts"].append(float(b["avg_packet_loss_pct"]))
+        if not all_ts:
+            logger.warning("aggregated-dashboard sem wan_activity — throughput/dashboard_stats não coletados")
+            return {}
+        first_full = -(-min(all_ts) // H) * H        # primeira hora com início coberto
+        last_full_end = (max(all_ts) + 300) // H * H  # fim da última hora fechada
+        return {h: v for h, v in acc.items() if first_full <= h and h + H <= last_full_end}
+
+    def _collect_wan_throughput_v2(self) -> None:
+        """Throughput horário (WAN + WAN2, bytes) via _wan_activity_hourly(); dedupe no DB."""
+        hours = self._wan_activity_hourly()
+        records = [{
+            "timestamp": datetime.utcfromtimestamp(h),
+            "rx_bytes":  int(sum(g["rx"] for g in grps.values())),
+            "tx_bytes":  int(sum(g["tx"] for g in grps.values())),
+        } for h, grps in sorted(hours.items())]
+        if records:
+            inserted = self._db.insert_wan_throughput(records, interval="hourly")
+            if inserted:
+                logger.info("WAN throughput v2 [hourly]: {} horas, {} novas", len(records), inserted)
+
+    def _collect_dashboard_stats_v2(self) -> None:
+        """
+        dashboard_stats a partir de wan_activity (UniFi OS 6.x, /stat/dashboard vazio).
+        Latência e perda vêm do WAN principal ("WAN"); dropped_rate = perda média de
+        pacotes como fração 0-1. retries_rate fica NULL: o widget wifi_tx_retries da v2
+        é só um retrato instantâneo por AP, sem histórico horário — gravar o valor de
+        agora em horas passadas seria dado inventado.
+        """
+        inserted = 0
+        hours = self._wan_activity_hourly()
+        for h, grps in sorted(hours.items()):
+            w1, w2 = grps.get("WAN") or {}, grps.get("WAN2") or {}
+            lat = w1.get("lat_avgs") or []
+            loss = w1.get("loss_pcts") or []
+            if self._db.insert_dashboard_stat({
+                "timestamp":     datetime.utcfromtimestamp(h),
+                "wan_rx_bytes":  int(w1.get("rx") or 0),
+                "wan_tx_bytes":  int(w1.get("tx") or 0),
+                "wan2_rx_bytes": int(w2.get("rx") or 0),
+                "wan2_tx_bytes": int(w2.get("tx") or 0),
+                "latency_avg":   round(sum(lat) / len(lat), 1) if lat else None,
+                "latency_min":   w1.get("lat_min"),
+                "latency_max":   w1.get("lat_max"),
+                "dropped_rate":  round(sum(loss) / len(loss) / 100, 4) if loss else None,
+                "retries_rate":  None,
+            }):
+                inserted += 1
+        if inserted:
+            logger.info("Dashboard stats v2: {} horas, {} novas", len(hours), inserted)
 
     # ------------------------------------------------------------------
     # Dashboard Stats (/stat/dashboard — hourly WAN quality metrics)
@@ -1478,7 +1672,12 @@ class DataCollector:
         """
         buckets = self._api.get_dashboard_stats()
         if not buckets:
-            logger.debug("Dashboard stats: /stat/dashboard sem dados")
+            # UniFi OS 6.x (UDM-Pro 6.0.19): /stat/dashboard responde [] — tabela ficou
+            # sem nenhuma linha. Fonte alternativa: aggregated-dashboard (v2).
+            try:
+                self._collect_dashboard_stats_v2()
+            except Exception as exc:
+                logger.warning("Dashboard stats v2 falhou: {}", exc)
             return
 
         inserted = 0
@@ -1585,7 +1784,17 @@ class DataCollector:
         # ── 2. Túneis site-to-site — Integrations API (com uptime real) ──────
         # Endpoint oficial Network API 10.3.58: GET /v1/sites/{siteId}/vpn/site-to-site-tunnels
         # Retorna campos: name, status (CONNECTED/DISCONNECTED), uptimeSec, remoteIp, wanId
-        integ_tunnels = self._api.get_site_to_site_tunnels_integrations()
+        integ_tunnels_raw = self._api.get_site_to_site_tunnels_integrations()
+        # Lista de nomes de túneis CONFIGURADOS (fonte estável — não depende de
+        # histórico de eventos do syslog). Usada mais abaixo como registro
+        # autoritativo de quais túneis precisam de uma linha a cada ciclo, mesmo
+        # quando não há evento novo de connect/disconnect na janela do syslog —
+        # bug corrigido em 2026-09-04 (ALARES-DC ficou 23 dias sem nenhuma linha
+        # gravada em vpn_status porque nenhum evento dele aparecia mais na janela).
+        configured_tunnel_names = {
+            t.get("name") for t in (integ_tunnels_raw or []) if t.get("name")
+        }
+        integ_tunnels = integ_tunnels_raw
         # Esta versão do endpoint retorna apenas configuração (sem status/uptimeSec).
         # Só usar os dados se houver campos de status reais — caso contrário cair
         # no fallback de syslog que é mais preciso para esta versão do firmware.
@@ -1702,8 +1911,43 @@ class DataCollector:
                         "vpn_type":  network.get("vpn_type", "ipsec-vpn"),
                     }
 
+            # ── Mapa persistido tunnel_name → WAN, aprendido de eventos passados ──
+            # O system-log do UDM-Pro guarda só uma janela curta/rotativa de eventos
+            # (confirmado ao vivo em 2026-09-04: categoria VPN só tinha 7 eventos,
+            # todos de VIVO-DC, nenhum de ALARES-DC — mesmo a janela cobrindo de
+            # 21/07 até hoje, o último DISCONNECTED de ALARES-DC em 12/08 já não
+            # está mais lá). Sem isso, um túnel "quieto" (sem novo connect/disconnect)
+            # simplesmente sumia de tunnel_meta e nenhuma linha nova era gravada pra
+            # ele — nunca mais, mesmo que o WAN por trás dele volte a ficar saudável.
+            # Bug real corrigido aqui: ALARES-DC ficou 23 dias sem nenhuma linha em
+            # vpn_status, com o alerta crítico preso sem confirmação nem resolução.
+            import json as _json
+            try:
+                wan_map: Dict[str, str] = _json.loads(
+                    self._db.get_state("vpn_tunnel_wan_map") or "{}"
+                )
+            except (ValueError, TypeError):
+                wan_map = {}
+            for _tname, _meta in tunnel_meta.items():
+                if _meta.get("wan"):
+                    wan_map[_tname] = _meta["wan"]
+
+            # Túneis configurados (Integrations API) sem evento na janela do syslog:
+            # ainda precisam de uma linha a cada ciclo — avaliados abaixo só pelo
+            # status do WAN (persistido ou aprendido agora), nunca pela heurística
+            # de idade de evento (não existe idade quando não há evento nenhum).
+            for _tname in configured_tunnel_names:
+                if _tname not in tunnel_meta:
+                    tunnel_meta[_tname] = {
+                        "remote_ip":       None,
+                        "wan":             wan_map.get(_tname),
+                        "vpn_type":        "ipsec-vpn",
+                        "no_recent_event": True,
+                    }
+
+            self._db.upsert_state("vpn_tunnel_wan_map", _json.dumps(wan_map))
+
             if tunnel_meta:
-                import time as _time
                 from datetime import datetime as _dt
 
                 def _parse_ts(ev: Dict) -> float:
@@ -1749,6 +1993,39 @@ class DataCollector:
                 now_ts = _time.time()
                 online_count = 0
                 for tname, meta in tunnel_meta.items():
+                    if meta.get("no_recent_event"):
+                        # Sem NENHUM evento de connect/disconnect na janela do syslog
+                        # — a heurística de idade não se aplica (não há idade). Único
+                        # sinal confiável que resta: o status do WAN que sustenta o
+                        # túnel (persistido em wan_map, ou 'unknown' se ainda não foi
+                        # aprendido). Nunca assume "online" sem essa confirmação
+                        # positiva — foi exatamente a falta disso que travou o
+                        # alerta de ALARES-DC por 23 dias.
+                        wan_iface = _WAN_ID_TO_IFACE.get((meta.get("wan") or "").upper())
+                        wan_state = wan_status_map.get(wan_iface) if wan_iface else None
+                        if wan_state == "ok":
+                            vpn_ok, uptime_est, src = True, None, "wan_fallback_no_syslog"
+                        elif wan_state == "down":
+                            vpn_ok, uptime_est, src = False, None, "wan_fallback_no_syslog"
+                        else:
+                            vpn_ok, uptime_est, src = False, None, "wan_fallback_unknown"
+                        logger.info(
+                            "VPN: túnel '{}' sem evento no syslog (janela curta do "
+                            "UDM-Pro) — status do WAN '{}'={} → {}",
+                            tname, meta.get("wan") or "?", wan_state,
+                            "online" if vpn_ok else "offline",
+                        )
+                        records.append({
+                            "tunnel_name": tname,
+                            "status":      "running" if vpn_ok else "down",
+                            "remote_ip":   meta["remote_ip"],
+                            "uptime":      uptime_est,
+                            "source":      src,
+                        })
+                        if vpn_ok:
+                            online_count += 1
+                        continue
+
                     latest_ts = tunnel_latest_ts.get(tname, 0.0)
                     latest_ev = tunnel_latest_ev.get(tname, "")
                     age_sec   = (now_ts - latest_ts) if latest_ts else 0.0
@@ -1990,6 +2267,7 @@ class DataCollector:
             iface      = row.get("interface") or "WAN"
             key        = f"wan:{iface}"
             lat_key    = f"wan:latency:{iface}"
+            qual_key   = f"wan:quality:{iface}"
             stale_key  = f"wan:stale:{iface}"
             wan_entity = f"wan_iface:{iface}"
 
@@ -2041,6 +2319,7 @@ class DataCollector:
                     entity_label = iface,
                 )
                 self._db.resolve_alert(lat_key)
+                self._db.resolve_alert(qual_key)
             else:
                 self._db.resolve_alert(key)
                 # Detectar degradação de latência em relação ao baseline histórico
@@ -2078,6 +2357,48 @@ class DataCollector:
                         self._db.resolve_alert(lat_key)
                 else:
                     self._db.resolve_alert(lat_key)
+
+                # ── Qualidade do link (% de disponibilidade das sondas de ping) ──────
+                # Sinal diferente de status up/down: um link pode aparecer "ok" (uptime
+                # presente) e ainda assim estar perdendo pacote de forma real — foi
+                # assim que o WAN2/Alares apareceu "ok" com só 93,5% de disponibilidade
+                # (achado de 2026-09-04). A janela já vem agregada por horas pela própria
+                # API do UniFi, então uma leitura abaixo do limiar já reflete instabilidade
+                # sustentada, não um blip de uma sonda isolada — não precisa de média
+                # de N leituras como o satisfaction score de Wi-Fi.
+                avail = row.get("availability")
+                if avail is not None:
+                    if avail < 95.0:
+                        self._db.upsert_alert(
+                            source_key   = qual_key,
+                            severity     = "critical",
+                            category     = "wan",
+                            title        = f"Qualidade {iface} crítica — {avail:.1f}% de disponibilidade",
+                            message      = (
+                                f"As sondas de ping de {iface} só tiveram sucesso em {avail:.1f}% "
+                                "da janela de monitoramento — perda de pacote real, mesmo com o "
+                                "link classificado como 'ok'. Possível instabilidade/flapping."
+                            ),
+                            entity       = wan_entity,
+                            entity_label = iface,
+                        )
+                    elif avail < 99.0:
+                        self._db.upsert_alert(
+                            source_key   = qual_key,
+                            severity     = "warning",
+                            category     = "wan",
+                            title        = f"Qualidade {iface} degradada — {avail:.1f}% de disponibilidade",
+                            message      = (
+                                f"As sondas de ping de {iface} tiveram {avail:.1f}% de sucesso na "
+                                "janela de monitoramento — alguma perda de pacote. Monitorar."
+                            ),
+                            entity       = wan_entity,
+                            entity_label = iface,
+                        )
+                    else:
+                        self._db.resolve_alert(qual_key)
+                else:
+                    self._db.resolve_alert(qual_key)
 
     def _check_packet_loss_alerts(self) -> None:
         """
@@ -2130,10 +2451,8 @@ class DataCollector:
 
     def _check_collector_health(self) -> None:
         """Alerta se o collector estiver travado ou atrasado."""
-        state = self._db.upsert_state  # just verifying db is reachable
         last_ts_str = None
         try:
-            from sqlalchemy.orm import Session as _Sess
             with self._db._session() as sess:
                 from src.models import CollectionState as _CS
                 row = sess.query(_CS).filter(_CS.key == "last_collection_ts").first()

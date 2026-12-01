@@ -51,6 +51,12 @@ class WANStatus(Base):
     rx_bytes   = Column(BigInteger)
     tx_bytes   = Column(BigInteger)
     wan_ip     = Column(String(45))
+    # % de disponibilidade das sondas de ping do UniFi (uptime_stats.<IFACE>.availability)
+    # dentro da janela de monitoramento atual — sinal de QUALIDADE, distinto de status
+    # up/down. Um link pode aparecer "ok" (uptime presente) e ainda assim estar com perda
+    # de pacote/instabilidade real (ex: WAN2/Alares chegou a mostrar 93,5% de disponibilidade
+    # enquanto status='ok' — achado da auditoria de 2026-09-04, confirmado ao vivo).
+    availability = Column(Float)
 
     __table_args__ = (
         Index("ix_wan_interface_ts", "interface", "timestamp"),
@@ -70,7 +76,7 @@ class FirewallBlock(Base):
     id           = Column(Integer, primary_key=True, autoincrement=True)
     timestamp    = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
     raw_event_id = Column(String(128), nullable=False, unique=True, index=True)  # UUID ou ObjectID
-    client_mac   = Column(String(17), index=True)
+    client_mac   = Column(String(17))  # coberto pelo índice composto ix_fb_mac_ts abaixo
     client_ip    = Column(String(45))
     client_name  = Column(String(255))
     rule_name    = Column(String(255))
@@ -151,7 +157,7 @@ class ClientSnapshot(Base):
 
     id            = Column(Integer, primary_key=True, autoincrement=True)
     timestamp     = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
-    client_mac    = Column(String(17), index=True)
+    client_mac    = Column(String(17))  # coberto pelo índice composto ix_cs_mac_ts abaixo
     signal        = Column(Integer)        # RSSI dBm (negativo, ex: -65)
     noise         = Column(Integer)        # noise floor dBm
     tx_rate       = Column(Float)          # Mbps negociados tx
@@ -177,7 +183,7 @@ class APStat(Base):
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     timestamp       = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
-    mac             = Column(String(17), index=True)
+    mac             = Column(String(17))  # coberto pelo índice composto ix_ap_mac_ts abaixo
     name            = Column(String(255))
     model           = Column(String(100))
     ip              = Column(String(45))
@@ -205,7 +211,7 @@ class DeviceStat(Base):
 
     id                      = Column(Integer, primary_key=True, autoincrement=True)
     timestamp               = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
-    device_mac              = Column(String(17), index=True)
+    device_mac              = Column(String(17))  # coberto pelo índice composto ix_device_mac_ts abaixo
     device_name             = Column(String(255))
     device_model            = Column(String(100))
     device_ip               = Column(String(45))
@@ -242,7 +248,7 @@ class PortStat(Base):
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     timestamp       = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
-    device_mac      = Column(String(17), index=True)
+    device_mac      = Column(String(17))  # coberto pelo índice composto ix_port_device_ts abaixo
     port_idx        = Column(Integer)
     port_name       = Column(String(64))
     speed           = Column(Integer)           # negotiated speed Mbps
@@ -277,10 +283,6 @@ class SpeedtestResult(Base):
     isp_org         = Column(String(255))
     wan_ip          = Column(String(45))
 
-    __table_args__ = (
-        Index("ix_speedtest_ts", "timestamp"),
-    )
-
 
 class NetworkStat(Base):
     """Per-network traffic and client statistics."""
@@ -288,7 +290,7 @@ class NetworkStat(Base):
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     timestamp       = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
-    network_name    = Column(String(255), index=True)         # Nome da rede
+    network_name    = Column(String(255))                     # Nome da rede — coberto pelo índice composto ix_network_name_ts abaixo
     network_id      = Column(String(128))                     # ID da rede no UniFi
     ip_subnet       = Column(String(45))                      # Sub-rede IP
     num_clients     = Column(Integer, default=0)              # Número de clientes
@@ -323,7 +325,7 @@ class RogueAPSighting(Base):
     __tablename__ = "rogue_ap_sightings"
 
     id        = Column(Integer, primary_key=True, autoincrement=True)
-    bssid     = Column(String(17), index=True)
+    bssid     = Column(String(17))  # coberto pelo índice composto ix_rogue_sighting_bssid_ap abaixo
     ap_mac    = Column(String(17))
     ap_name   = Column(String(100))
     signal    = Column(Integer)
@@ -339,7 +341,7 @@ class WANThroughput(Base):
     __tablename__ = "wan_throughput"
 
     id         = Column(Integer, primary_key=True, autoincrement=True)
-    timestamp  = Column(DateTime, nullable=False, index=True)  # bucket time
+    timestamp  = Column(DateTime, nullable=False)  # bucket time — coberto pelo índice composto ix_wt_ts_interval abaixo
     interval   = Column(String(20), default="hourly")           # hourly | 5minutes | daily
     rx_bytes   = Column(BigInteger, default=0)
     tx_bytes   = Column(BigInteger, default=0)
@@ -442,10 +444,6 @@ class AgentInsight(Base):
     wan_status   = Column(String(20))        # ok | degraded | down
     vpn_status   = Column(String(20))        # ok | degraded | down
 
-    __table_args__ = (
-        Index("ix_ai_created", "created_at"),
-    )
-
 
 class DashboardStat(Base):
     """Hourly WAN quality metrics from /stat/dashboard — latency, drops, retries, WAN1+WAN2 bytes."""
@@ -462,10 +460,6 @@ class DashboardStat(Base):
     latency_max   = Column(Float)    # ms
     dropped_rate  = Column(Float)    # dropped_rate_avg (fraction 0-1)
     retries_rate  = Column(Float)    # retries_rate_avg (fraction 0-1)
-
-    __table_args__ = (
-        Index("ix_ds_ts", "timestamp"),
-    )
 
 
 class TrafficFlow(Base):
@@ -503,7 +497,3 @@ class TrafficFlow(Base):
     policy_name    = Column(String(255))      # regra de firewall que bateu neste flow
     bytes_total    = Column(BigInteger, default=0)
     packets_total  = Column(Integer, default=0)
-
-    __table_args__ = (
-        Index("ix_tf_ts", "timestamp"),
-    )

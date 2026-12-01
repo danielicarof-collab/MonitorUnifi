@@ -20,7 +20,7 @@ from loguru import logger
 
 from src.database_manager import DatabaseManager
 from ui.components import overview, violators, security, reports, devices, infrastructure, flows
-from ui.components.theme import inject_css, fmt_uptime
+from ui.components.theme import inject_css
 
 st.set_page_config(
     page_title="UniFi Intelligence Hub",
@@ -44,12 +44,12 @@ def _sidebar(db: DatabaseManager) -> str:
         st.markdown(
             """
             <div style="text-align:center; padding:16px 0 12px;">
-              <div style="font-size:11px; color:#4b5563; font-weight:600;
+              <div style="font-size:11px; color:#7d8798; font-weight:600;
                    text-transform:uppercase; letter-spacing:0.15em; margin-bottom:4px;">
                 FOMENTO DO BRASIL</div>
               <div style="font-size:26px; font-weight:800; color:#58a6ff;
                    letter-spacing:-0.02em; line-height:1;">UniFi</div>
-              <div style="font-size:10px; color:#6b7280; font-weight:600;
+              <div style="font-size:10px; color:#8b95a5; font-weight:600;
                    text-transform:uppercase; letter-spacing:0.14em; margin-top:2px;">
                 Intelligence Hub</div>
             </div>
@@ -147,15 +147,16 @@ def _sidebar(db: DatabaseManager) -> str:
             else:
                 coll_color = "#ff7b72"
                 coll_label = "Sem coleta"
-        except Exception:
-            coll_color = "#4b5563"
+        except Exception as exc:
+            logger.warning("Falha ao carregar status do collector: {}", exc)
+            coll_color = "#7d8798"
             coll_label = "Desconhecido"
 
         st.markdown(
             f"""
             <div style="background:#161b22; border:1px solid #21262d; border-radius:8px;
                  padding:8px 12px; margin:6px 0;">
-              <div style="color:#4b5563; font-size:10px; text-transform:uppercase;
+              <div style="color:#7d8798; font-size:10px; text-transform:uppercase;
                    letter-spacing:0.08em; margin-bottom:3px;">STATUS</div>
               <div style="display:flex; align-items:center; gap:6px;">
                 <div style="width:7px; height:7px; background:{coll_color};
