@@ -9,6 +9,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    to_local,
     show_plotly,
     metric_card, plotly_dark_layout, section_header, alert_card,
     format_datetime, format_number, esc, thin_bar,
@@ -318,7 +319,7 @@ def render(db: DatabaseManager) -> None:
         def _hourly(df: pd.DataFrame, ts_col: str) -> pd.Series:
             if df.empty:
                 return pd.Series(dtype=int)
-            tmp = pd.to_datetime(df[ts_col]).dt.floor("h")
+            tmp = to_local(df[ts_col]).dt.floor("h")   # banco é UTC
             return tmp.value_counts().sort_index()
 
         blocks_h  = _hourly(block_df,  "timestamp")

@@ -8,11 +8,14 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.database_manager import DatabaseManager
+from ui.components.speedtest_charts import (
+    render_speedtest_charts, _DL_COLOR, _UL_COLOR, _PING_COLOR,
+)
 from ui.components.theme import (
     show_plotly,
     fmt_bytes_rate, fmt_uptime, fmt_bytes,
     metric_card, plotly_dark_layout, section_header, esc,
-    mini_stat, _LOCAL_TZ,
+    mini_stat, to_local,
 )
 
 
@@ -269,8 +272,7 @@ def _render_hardware_health(dev_df: pd.DataFrame, db: DatabaseManager) -> None:
                 # CPU+memória (mesma unidade, um eixo) e temperatura com as faixas
                 # de _temp_color() (55 °C atenção, 70 °C crítico).
                 h = hist.copy()
-                h["ts"] = (pd.to_datetime(h["timestamp"]).dt.tz_localize("UTC")
-                           .dt.tz_convert(_LOCAL_TZ).dt.tz_localize(None))
+                h["ts"] = to_local(h["timestamp"])
                 has_temp = h["temp_cpu"].notna().any()
                 cols = st.columns([3, 2]) if has_temp else [st.container()]
                 with cols[0]:
@@ -378,95 +380,7 @@ def _render_speedtest(db: DatabaseManager) -> None:
             unsafe_allow_html=True,
         )
 
-    if len(df) >= 2:
-        plot_df = _speedtest_with_gaps(df)
-        c1, c2 = st.columns([3, 2])
-        with c1:
-            _speedtest_speed_chart(plot_df)
-        with c2:
-            _speedtest_ping_chart(plot_df)
-
-
-# Paleta validada (skill dataviz, modo escuro, superfície #0d1117): download
-# verde-azulado × upload laranja, ΔE 12 sob protanopia (o verde #3fb950 com
-# laranja dava 6,4 — zona de risco). Upload também é tracejado + rótulo direto,
-# então a cor nunca é o único canal.
-_DL_COLOR   = "#2f9e8f"
-_UL_COLOR   = "#d97b2b"
-_PING_COLOR = "#3f8fe8"
-_SPEED_GAP  = pd.Timedelta(days=10)   # speedtest é semanal; buraco maior = sem medição
-
-
-def _speedtest_with_gaps(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Converte para horário local e insere uma linha vazia onde há buraco > 10 dias,
-    para o gráfico NÃO desenhar uma reta ligando medições separadas por semanas
-    (ex: servidor fora do ar de 22/10 a 30/11 parecia uma medição contínua).
-    """
-    d = df.copy()
-    d["ts"] = (pd.to_datetime(d["timestamp"]).dt.tz_localize("UTC")
-               .dt.tz_convert(_LOCAL_TZ).dt.tz_localize(None))
-    d = d.sort_values("ts").reset_index(drop=True)
-    rows = []
-    for i, r in d.iterrows():
-        if i and r["ts"] - d.at[i - 1, "ts"] > _SPEED_GAP:
-            rows.append({"ts": d.at[i - 1, "ts"] + (r["ts"] - d.at[i - 1, "ts"]) / 2})
-        rows.append(r.to_dict())
-    return pd.DataFrame(rows)
-
-
-def _speedtest_layout(title: str) -> dict:
-    layout = plotly_dark_layout()
-    layout.update({
-        "title":     {"text": title, "font": {"size": 13, "color": "#8b949e"}, "x": 0},
-        "height":    280,
-        "hovermode": "x unified",
-        "xaxis":     {"gridcolor": "#1c2333", "tickformat": "%d/%m", "hoverformat": "%d/%m/%Y %H:%M"},
-        "yaxis":     {"gridcolor": "#1c2333", "zerolinecolor": "#30363d", "rangemode": "tozero"},
-        "margin":    {"t": 44, "b": 30, "l": 50, "r": 70},
-        "hoverlabel": {"bgcolor": "#161b22", "bordercolor": "#30363d", "font": {"color": "#e6edf3"}},
-    })
-    return layout
-
-
-def _speedtest_speed_chart(d: pd.DataFrame) -> None:
-    fig = go.Figure()
-    for col, label, color, dash in (
-        ("download_mbps", "↓ Download", _DL_COLOR, "solid"),
-        ("upload_mbps",   "↑ Upload",   _UL_COLOR, "dash"),
-    ):
-        fig.add_trace(go.Scatter(
-            x=d["ts"], y=d[col], name=label, mode="lines+markers", connectgaps=False,
-            line={"color": color, "width": 2, "dash": dash},
-            marker={"size": 8, "color": color, "line": {"color": "#0d1117", "width": 2}},
-            hovertemplate=f"{label}: <b>%{{y:.0f}} Mbps</b><extra></extra>",
-        ))
-        last = d.dropna(subset=[col]).iloc[-1]
-        fig.add_annotation(   # rótulo direto no último ponto (texto em cor de texto)
-            x=last["ts"], y=last[col], text=f"{label} {last[col]:.0f}",
-            showarrow=False, xanchor="left", xshift=8,
-            font={"color": "#c9d1d9", "size": 11},
-        )
-    layout = _speedtest_layout("Velocidade do speedtest (Mbps) — últimos 90 dias")
-    layout["yaxis"]["title"] = "Mbps"
-    layout["legend"] = {"orientation": "h", "y": 1.12, "x": 1, "xanchor": "right",
-                        "font": {"color": "#c9d1d9", "size": 11}}
-    fig.update_layout(**layout)
-    show_plotly(fig)
-
-
-def _speedtest_ping_chart(d: pd.DataFrame) -> None:
-    fig = go.Figure(go.Scatter(
-        x=d["ts"], y=d["ping_ms"], name="Ping", mode="lines+markers", connectgaps=False,
-        line={"color": _PING_COLOR, "width": 2},
-        marker={"size": 8, "color": _PING_COLOR, "line": {"color": "#0d1117", "width": 2}},
-        hovertemplate="Ping: <b>%{y:.0f} ms</b><extra></extra>",
-    ))
-    layout = _speedtest_layout("Ping do speedtest (ms)")
-    layout["yaxis"]["title"] = "ms"
-    layout["showlegend"] = False
-    fig.update_layout(**layout)
-    show_plotly(fig)
+    render_speedtest_charts(df)
 
 
 # ------------------------------------------------------------------

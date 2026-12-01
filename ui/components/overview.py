@@ -11,6 +11,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    to_local,
     show_plotly,
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes, fmt_bytes_rate, fmt_uptime,
@@ -352,6 +353,7 @@ def _render_wan_trend(df: pd.DataFrame) -> None:
         return
 
     df = df.copy()
+    df["timestamp"] = to_local(df["timestamp"])   # banco é UTC
     df["rx_mb"] = df["rx_bytes"] / 1_048_576
     df["tx_mb"] = df["tx_bytes"] / 1_048_576
 
@@ -370,7 +372,7 @@ def _render_wan_trend(df: pd.DataFrame) -> None:
     ))
     layout = plotly_dark_layout()
     layout.update({
-        "title":  {"text": "WAN Throughput — Last 24h (hourly)", "font": {"size": 13, "color": "#8b949e"}, "x": 0},
+        "title":  {"text": "Throughput WAN — últimas 24h (por hora)", "font": {"size": 13, "color": "#8b949e"}, "x": 0},
         "height": 240,
         "xaxis":  {"gridcolor": "#1c2333", "zerolinecolor": "#1c2333"},
         "yaxis":  {"title": "MB/hr", "gridcolor": "#1c2333", "zerolinecolor": "#1c2333"},

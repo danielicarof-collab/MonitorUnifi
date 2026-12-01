@@ -557,7 +557,49 @@ def show_plotly(fig) -> None:
     escuro (medido em 2026-12-01: título rgb(26,26,46) com o tema; #c9d1d9 sem).
     Use SEMPRE este helper em vez de st.plotly_chart direto.
     """
+    _apply_ptbr_dates(fig)
     st.plotly_chart(fig, width="stretch", theme=None)
+
+
+# Formato de data pt-BR adaptativo ao zoom. Sem isso o Plotly escreve em inglês
+# ("Nov 25", "Dec 1, 2026"). dtickrange em ms: <1 dia → hora; <1 mês → dia/mês.
+_PTBR_DATE_STOPS = [
+    {"dtickrange": [None, 60_000],                "value": "%H:%M:%S"},
+    {"dtickrange": [60_000, 86_400_000],          "value": "%H:%M<br>%d/%m"},
+    {"dtickrange": [86_400_000, "M1"],            "value": "%d/%m"},
+    {"dtickrange": ["M1", "M12"],                 "value": "%m/%Y"},
+    {"dtickrange": ["M12", None],                 "value": "%Y"},
+]
+
+
+def _is_datetime_seq(values) -> bool:
+    import numpy as np
+    if values is None or len(values) == 0:
+        return False
+    v = values[0]
+    return isinstance(v, (datetime, np.datetime64)) or (
+        hasattr(values, "dtype") and np.issubdtype(getattr(values, "dtype"), np.datetime64)
+    )
+
+
+def _apply_ptbr_dates(fig) -> None:
+    """Aplica _PTBR_DATE_STOPS a cada eixo X de tempo que não define tickformat."""
+    date_axes = set()
+    for tr in fig.data:
+        if _is_datetime_seq(getattr(tr, "x", None)):
+            date_axes.add(getattr(tr, "xaxis", None) or "x")
+    for ax in date_axes:
+        name = "xaxis" if ax == "x" else "xaxis" + ax[1:]
+        axis = fig.layout[name]
+        if not axis.tickformat and not axis.tickformatstops:
+            axis.tickformatstops = _PTBR_DATE_STOPS
+
+
+def to_local(series):
+    """Série de timestamps UTC naive (padrão do banco) → horário local naive, para gráficos."""
+    import pandas as pd
+    return (pd.to_datetime(series).dt.tz_localize("UTC")
+            .dt.tz_convert(_LOCAL_TZ).dt.tz_localize(None))
 
 
 def plotly_dark_layout() -> dict:

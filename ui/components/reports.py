@@ -24,7 +24,11 @@ from fpdf import FPDF
 from loguru import logger
 
 from src.database_manager import DatabaseManager
+from ui.components.speedtest_charts import (
+    render_speedtest_charts, _DL_COLOR, _UL_COLOR, _PING_COLOR,
+)
 from ui.components.theme import (
+    to_local,
     show_plotly,
     alert_card, fmt_bytes, metric_card, plotly_dark_layout, section_header, info_box,
 )
@@ -470,52 +474,23 @@ def render(db: DatabaseManager) -> None:
         with col_dl:
             dl = latest.get("download_mbps")
             st.markdown(
-                metric_card("Download", f"{dl:.1f} Mbps" if pd.notna(dl) else "—", "Último speedtest", "⬇️", "#3fb950"),
+                metric_card("Download", f"{dl:.1f} Mbps" if pd.notna(dl) else "—", "Último speedtest", "⬇️", _DL_COLOR),
                 unsafe_allow_html=True,
             )
         with col_ul:
             ul = latest.get("upload_mbps")
             st.markdown(
-                metric_card("Upload", f"{ul:.1f} Mbps" if pd.notna(ul) else "—", "Último speedtest", "⬆️", "#ffa657"),
+                metric_card("Upload", f"{ul:.1f} Mbps" if pd.notna(ul) else "—", "Último speedtest", "⬆️", _UL_COLOR),
                 unsafe_allow_html=True,
             )
         with col_ping:
             ping = latest.get("ping_ms")
             st.markdown(
-                metric_card("Ping", f"{ping:.0f} ms" if pd.notna(ping) else "—", "Último speedtest", "📡", "#58a6ff"),
+                metric_card("Ping", f"{ping:.0f} ms" if pd.notna(ping) else "—", "Último speedtest", "📡", _PING_COLOR),
                 unsafe_allow_html=True,
             )
 
-        if len(speedtest_df) >= 2:
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=speedtest_df["timestamp"], y=speedtest_df["download_mbps"],
-                name="Download Mbps", mode="lines+markers",
-                line=dict(color="#3fb950", width=2),
-                fill="tozeroy", fillcolor="rgba(63,185,80,0.08)",
-            ))
-            fig.add_trace(go.Scatter(
-                x=speedtest_df["timestamp"], y=speedtest_df["upload_mbps"],
-                name="Upload Mbps", mode="lines+markers",
-                line=dict(color="#ffa657", width=2),
-            ))
-            fig.add_trace(go.Scatter(
-                x=speedtest_df["timestamp"], y=speedtest_df["ping_ms"],
-                name="Ping ms", mode="lines+markers",
-                line=dict(color="#58a6ff", width=1, dash="dot"),
-                yaxis="y2",
-            ))
-            layout = plotly_dark_layout()
-            layout.update({
-                "height": 300,
-                "xaxis":  {"gridcolor": "#21262d", "zerolinecolor": "#21262d"},
-                "yaxis":  {"title": "Mbps", "gridcolor": "#21262d", "zerolinecolor": "#21262d"},
-                "yaxis2": {"title": "ms", "overlaying": "y", "side": "right", "showgrid": False},
-                "legend": {"orientation": "h", "y": 1.08},
-                "margin": {"t": 30, "b": 30, "l": 40, "r": 60},
-            })
-            fig.update_layout(**layout)
-            show_plotly(fig)
+        render_speedtest_charts(speedtest_df)
 
         if st.button("Exportar Speedtest (CSV)", key="csv_speedtest"):
             st.download_button(
@@ -540,6 +515,7 @@ def render(db: DatabaseManager) -> None:
         )
     else:
         wan_df = wan_df.copy()
+        wan_df["timestamp"] = to_local(wan_df["timestamp"])   # banco é UTC
         wan_df["rx_gb"] = wan_df["rx_bytes"] / 1_073_741_824
         wan_df["tx_gb"] = wan_df["tx_bytes"] / 1_073_741_824
 
