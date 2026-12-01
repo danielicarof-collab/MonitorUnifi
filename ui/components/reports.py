@@ -25,6 +25,7 @@ from loguru import logger
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     alert_card, fmt_bytes, metric_card, plotly_dark_layout, section_header, info_box,
 )
 
@@ -514,7 +515,7 @@ def render(db: DatabaseManager) -> None:
                 "margin": {"t": 30, "b": 30, "l": 40, "r": 60},
             })
             fig.update_layout(**layout)
-            st.plotly_chart(fig, width="stretch")
+            show_plotly(fig)
 
         if st.button("Exportar Speedtest (CSV)", key="csv_speedtest"):
             st.download_button(
@@ -563,7 +564,7 @@ def render(db: DatabaseManager) -> None:
             "margin":  {"t": 30, "b": 30, "l": 40, "r": 20},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, width="stretch")
+        show_plotly(fig)
 
         if st.button("Exportar Throughput WAN (CSV)", key="csv_wan"):
             st.download_button(
@@ -610,7 +611,7 @@ def render(db: DatabaseManager) -> None:
                     "margin":     {"t": 40, "b": 10, "l": 10, "r": 10},
                 })
                 fig_pie.update_layout(**pie_layout)
-                st.plotly_chart(fig_pie, width="stretch")
+                show_plotly(fig_pie)
 
         with col_table:
             display_dpi = dpi_df.copy()

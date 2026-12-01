@@ -547,6 +547,19 @@ DEVICE_COLORS: dict[str, str] = {
 # Layout Plotly padrão
 # ------------------------------------------------------------------
 
+def show_plotly(fig) -> None:
+    """
+    Renderiza um gráfico Plotly SEM o tema do Streamlit.
+
+    O config.toml usa base="light"; com o padrão theme="streamlit", o Streamlit
+    injeta texto escuro (#1a1a2e) em título e legenda, que vence o layout.font de
+    plotly_dark_layout() — títulos e legendas ficavam quase invisíveis no fundo
+    escuro (medido em 2026-12-01: título rgb(26,26,46) com o tema; #c9d1d9 sem).
+    Use SEMPRE este helper em vez de st.plotly_chart direto.
+    """
+    st.plotly_chart(fig, width="stretch", theme=None)
+
+
 def plotly_dark_layout() -> dict:
     return {
         "template":      "plotly_dark",

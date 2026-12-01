@@ -24,6 +24,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     _LOCAL_TZ,
     fmt_bytes,
     latency_color,
@@ -148,7 +149,7 @@ def _render_latency(df: pd.DataFrame) -> None:
     layout["yaxis"].update({"title": "ms", "rangemode": "tozero"})
     layout["xaxis"]["hoverformat"] = "%d/%m %H:00"
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 def _render_loss(df: pd.DataFrame) -> None:
@@ -177,7 +178,7 @@ def _render_loss(df: pd.DataFrame) -> None:
     layout["xaxis"]["hoverformat"] = "%d/%m %H:00"
     layout["bargap"] = 0.3
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 def _unit(max_bytes: float) -> tuple[float, str]:
@@ -219,7 +220,7 @@ def _render_wan_traffic(df: pd.DataFrame, prefix: str, label: str, color: str) -
     # Eixo Y sem sinal negativo: a metade de baixo é upload, não valor negativo
     vals, text = _mirror_ticks(float(rx.max()) / div, float(tx.max()) / div)
     fig.update_yaxes(tickvals=vals, ticktext=text)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 def _nice_step(span: float) -> float:

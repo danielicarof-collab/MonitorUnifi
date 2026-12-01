@@ -9,6 +9,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes_rate, fmt_uptime,
     metric_card, plotly_dark_layout, esc,
@@ -308,7 +309,7 @@ def _render_classification_tab(type_df: pd.DataFrame, all_df: pd.DataFrame) -> N
             "margin": {"t": 50, "b": 10, "l": 10, "r": 10},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, width="stretch")
+        show_plotly(fig)
 
     with col_info:
         # Tabela com barras de progresso como texto

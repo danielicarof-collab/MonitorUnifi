@@ -9,6 +9,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     metric_card, plotly_dark_layout, section_header, alert_card,
     format_datetime, format_number, esc, thin_bar,
 )
@@ -168,7 +169,7 @@ def _render_blocked_services(db: DatabaseManager, days: int) -> None:
             "showlegend": False,
         })
         fig_pie.update_layout(**layout_pie)
-        st.plotly_chart(fig_pie, width="stretch")
+        show_plotly(fig_pie)
 
     with col_dev:
         st.markdown(
@@ -200,7 +201,7 @@ def _render_blocked_services(db: DatabaseManager, days: int) -> None:
                 "margin": {"t": 10, "b": 10, "l": 10, "r": 60},
             })
             fig_dev.update_layout(**layout_dev)
-            st.plotly_chart(fig_dev, width="stretch")
+            show_plotly(fig_dev)
 
     # ── Tabela detalhada por serviço ───────────────────────────────────
     with st.expander("📋 Detalhamento por serviço", expanded=False):
@@ -346,7 +347,7 @@ def render(db: DatabaseManager) -> None:
             "margin":  {"t": 30, "b": 30, "l": 40, "r": 20},
         })
         fig.update_layout(**layout)
-        st.plotly_chart(fig, width="stretch")
+        show_plotly(fig)
 
     st.divider()
 
@@ -453,7 +454,7 @@ def render(db: DatabaseManager) -> None:
             "margin": {"t": 20, "b": 20, "l": 140, "r": 80},
         })
         fig_cat.update_layout(**layout_cat)
-        st.plotly_chart(fig_cat, width="stretch")
+        show_plotly(fig_cat)
     else:
         st.info("Sem dados de categoria no período.")
 
@@ -497,7 +498,7 @@ def render(db: DatabaseManager) -> None:
                 "margin": {"t": 20, "b": 30, "l": 20, "r": 20},
             })
             fig2.update_layout(**layout2)
-            st.plotly_chart(fig2, width="stretch")
+            show_plotly(fig2)
 
         with col_detail:
             rows_html = ""

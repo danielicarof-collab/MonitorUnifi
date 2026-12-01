@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.database_manager import DatabaseManager
-from ui.components.theme import metric_card, plotly_dark_layout, section_header, thin_bar
+from ui.components.theme import metric_card, plotly_dark_layout, section_header, thin_bar, show_plotly
 
 _RULE_TYPE_LABELS = {
     "traffic_rule":  "🟠 Regra de Tráfego",
@@ -100,7 +100,7 @@ def render(db: DatabaseManager) -> None:
         "margin": {"l": 10, "r": 70, "t": 20, "b": 30},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
     # ------------------------------------------------------------------
     # Tabela ranking detalhada
@@ -161,7 +161,7 @@ def render(db: DatabaseManager) -> None:
             layout2 = plotly_dark_layout()
             layout2.update({"showlegend": False, "height": 320, "margin": {"t": 20, "b": 10, "l": 10, "r": 10}})
             fig2.update_layout(**layout2)
-            st.plotly_chart(fig2, width="stretch")
+            show_plotly(fig2)
 
         with col_cat:
             rows_html = ""

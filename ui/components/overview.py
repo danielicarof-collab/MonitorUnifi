@@ -11,6 +11,7 @@ import streamlit as st
 
 from src.database_manager import DatabaseManager
 from ui.components.theme import (
+    show_plotly,
     DEVICE_COLORS, DEVICE_ICONS,
     fmt_bytes, fmt_bytes_rate, fmt_uptime,
     plotly_dark_layout,
@@ -302,7 +303,7 @@ def _render_device_donut(type_df: pd.DataFrame) -> None:
         "margin":     {"t": 40, "b": 10, "l": 10, "r": 100},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 # ── Top bandwidth ─────────────────────────────────────────────────────────────
@@ -340,7 +341,7 @@ def _render_top_bandwidth(bw_df: pd.DataFrame) -> None:
         "margin":  {"t": 40, "b": 30, "l": 20, "r": 20},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 # ── WAN throughput trend ──────────────────────────────────────────────────────
@@ -377,7 +378,7 @@ def _render_wan_trend(df: pd.DataFrame) -> None:
         "margin": {"t": 40, "b": 30, "l": 40, "r": 20},
     })
     fig.update_layout(**layout)
-    st.plotly_chart(fig, width="stretch")
+    show_plotly(fig)
 
 
 # ── WAN uptime gauge ──────────────────────────────────────────────────────────
@@ -422,7 +423,7 @@ def _render_uptime_gauge(db: DatabaseManager) -> None:
             margin=dict(t=40, b=0, l=20, r=20),
             font=dict(color="#cdd9e5"),
         )
-        st.plotly_chart(fig, width="stretch")
+        show_plotly(fig)
 
     with col_d:
         def _stat(label, value, color):
