@@ -17,6 +17,8 @@ todo o histórico disponível (pode ser 12k+ eventos).
 from __future__ import annotations
 
 import re
+import json
+import os
 import signal
 import time
 from datetime import datetime, timezone
@@ -30,6 +32,8 @@ from src.api_client import UniFiAPIClient
 from src.audit_engine import AuditEngine
 from src.database_manager import DatabaseManager
 from src import agent as _agent
+from src.kpi import CONTRACT_STATE_KEY, update_kpis
+from src import net_probe
 
 # ── regex para parsear mensagem do system-log ─────────────────────────
 # Formato: "DEVICE_NAME MAC_SUFFIX was blocked from accessing DST_IP[:PORT]
@@ -96,6 +100,7 @@ class DataCollector:
             self._collect_wan_events()
             self._collect_wan_throughput()
             self._collect_dashboard_stats()
+            self._collect_wan_contract()
             self._collect_device_statistics()
             self._collect_port_stats()
             self._collect_network_statistics()
@@ -123,6 +128,10 @@ class DataCollector:
         schedule.every(1).hours.do(_agent.run_analysis, self._db)
         # Retenção de dados: uma vez por dia
         schedule.every().day.at("03:00").do(self._db.apply_data_retention, days=90)
+        # KPIs executivos: histórico permanente por dia fechado (src/kpi.py)
+        update_kpis(self._db)
+        net_probe.start(self._db)
+        schedule.every(1).hours.do(update_kpis, self._db)
         # VACUUM semanal (domingo, depois da retenção) — SQLite não devolve espaço em
         # disco após DELETE sem VACUUM; banco só crescia mesmo com retenção ativa
         # (achado da auditoria de 2026-09-04, banco em 1,1GB).
@@ -1670,6 +1679,27 @@ class DataCollector:
             inserted = self._db.insert_wan_throughput(records, interval="hourly")
             if inserted:
                 logger.info("WAN throughput v2 [hourly]: {} horas, {} novas", len(records), inserted)
+
+    def _collect_wan_contract(self) -> None:
+        """
+        Banda contratada por link (Mbps), base do KPI de uso de banda. Vale o cadastro do
+        UDM; sentido sem cadastro lá usa KPI_WAN{1,2}_CONTRACT_{DOWN,UP}_MBPS do .env (0 = não informado).
+        """
+        try:
+            details = ((self._agg_dashboard() or {}).get("wan") or {}).get("wan_details") or []
+            if not details:
+                return
+            contract = {}
+            for key, group in (("wan1", "WAN"), ("wan2", "WAN2")):
+                cap = next(((w.get("isp") or {}).get("capabilities") or {}
+                            for w in details if w.get("network_group") == group), {})
+                contract[key] = [
+                    (cap.get(f"{field}_kilobits_per_second") or 0) / 1000
+                    or float(os.getenv(f"KPI_{key.upper()}_CONTRACT_{env}_MBPS") or 0)
+                    for field, env in (("download", "DOWN"), ("upload", "UP"))]
+            self._db.upsert_state(CONTRACT_STATE_KEY, json.dumps(contract))
+        except Exception as exc:
+            logger.warning("Banda contratada não lida: {}", exc)
 
     def _collect_dashboard_stats_v2(self) -> None:
         """

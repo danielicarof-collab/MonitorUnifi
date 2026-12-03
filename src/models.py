@@ -531,3 +531,35 @@ class TrafficFlow(Base):
     policy_name    = Column(String(255))      # regra de firewall que bateu neste flow
     bytes_total    = Column(BigInteger, default=0)
     packets_total  = Column(Integer, default=0)
+
+
+class KpiDaily(Base):
+    """
+    KPIs executivos, uma linha por dia LOCAL fechado e por métrica.
+
+    Fica FORA de apply_data_retention de propósito: as tabelas brutas são apagadas
+    em 14-90 dias e este é o histórico permanente apresentado ao board.
+    Fórmulas e fontes em src/kpi.py e docs/KPIS.md.
+    """
+    __tablename__ = "kpi_daily"
+
+    day        = Column(String(10), primary_key=True)   # YYYY-MM-DD, horário local
+    metric     = Column(String(80), primary_key=True)
+    value      = Column(Float, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class NetProbe(Base):
+    """
+    Sonda de jitter do servidor para a internet, uma linha por minuto e destino (src/net_probe.py).
+    Sai pelo link em uso no momento (não mede o reserva parado). O UDM não fornece jitter.
+    """
+    __tablename__ = "net_probe"
+
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    timestamp  = Column(DateTime, nullable=False, index=True)   # início da rodada (UTC)
+    target     = Column(String(45), nullable=False)
+    sent       = Column(Integer, nullable=False)
+    received   = Column(Integer, nullable=False)
+    rtt_avg_ms = Column(Float)
+    jitter_ms  = Column(Float)      # média de |RTT(i) - RTT(i-1)| entre respostas consecutivas
