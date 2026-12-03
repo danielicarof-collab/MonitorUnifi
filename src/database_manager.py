@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from loguru import logger
-from sqlalchemy import create_engine, event, func, text
+from sqlalchemy import create_engine, event, func, or_, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 
@@ -1624,6 +1624,46 @@ class DatabaseManager:
                 wan_ip        = data.get("wan_ip"),
             ))
             sess.commit()
+
+    def upsert_speedtest_result(self, data: Dict[str, Any]) -> str:
+        """
+        Grava um speedtest com o horário do próprio UDM. Linha antiga do mesmo teste
+        (gravada pelo caminho legado com o horário da coleta, minutos ou horas depois se o
+        coletor estava parado, e possivelmente com a WAN errada) é corrigida em vez de
+        duplicada: mesma velocidade e mesmo ping até 1 dia após o teste.
+        Retorna "inserted", "fixed" ou "exists".
+        """
+        ts = data["timestamp"]
+        with self._session() as sess:
+            same = (sess.query(SpeedtestResult)
+                    .filter(SpeedtestResult.timestamp >= ts - timedelta(minutes=1),
+                            SpeedtestResult.timestamp <= ts + timedelta(days=1),
+                            SpeedtestResult.download_mbps == data.get("download_mbps"),
+                            SpeedtestResult.upload_mbps == data.get("upload_mbps"),
+                            or_(SpeedtestResult.ping_ms.is_(None),
+                                SpeedtestResult.ping_ms == data.get("ping_ms")))
+                    .order_by(SpeedtestResult.timestamp.asc())
+                    .first())
+            if same is not None:
+                if (same.interface, same.timestamp, same.isp_name) == (
+                        data["interface"], ts, data.get("isp_name") or same.isp_name):
+                    return "exists"
+                same.interface = data["interface"]
+                same.timestamp = ts
+                same.ping_ms   = data.get("ping_ms", same.ping_ms)
+                same.isp_name  = data.get("isp_name") or same.isp_name
+                sess.commit()
+                return "fixed"
+            sess.add(SpeedtestResult(
+                timestamp     = ts,
+                interface     = data["interface"],
+                ping_ms       = data.get("ping_ms"),
+                download_mbps = data.get("download_mbps"),
+                upload_mbps   = data.get("upload_mbps"),
+                isp_name      = data.get("isp_name"),
+            ))
+            sess.commit()
+            return "inserted"
 
     def get_speedtest_history(self, days: int = 30) -> pd.DataFrame:
         since = datetime.utcnow() - timedelta(days=days)

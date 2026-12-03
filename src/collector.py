@@ -101,6 +101,7 @@ class DataCollector:
             self._collect_wan_throughput()
             self._collect_dashboard_stats()
             self._collect_wan_contract()
+            self._collect_speedtests()
             self._collect_device_statistics()
             self._collect_port_stats()
             self._collect_network_statistics()
@@ -1304,13 +1305,17 @@ class DataCollector:
             sp_down = uplink.get("xput_down")   # Mbps float
             sp_up   = uplink.get("xput_up")     # Mbps float
             sp_ping = uplink.get("speedtest_ping") or uplink.get("latency")
-            if sp_down or sp_up:
+            # O uplink traz só o ÚLTIMO teste, de qualquer WAN (comment diz "WAN" mesmo
+            # quando foi a WAN2). Caminho de reserva: só vale sem o histórico v2.
+            sp_if = (dev.get("speedtest-status") or {}).get("interface_name")
+            sp_wan = "WAN2" if sp_if and sp_if == (dev.get("wan2") or {}).get("ifname") else "WAN"
+            if (sp_down or sp_up) and not self._speedtest_v2_ok:
                 speedtest_records.append({
-                    "interface":     "WAN",
+                    "interface":     sp_wan,
                     "ping_ms":       float(sp_ping) if sp_ping else None,
                     "download_mbps": float(sp_down) if sp_down else None,
                     "upload_mbps":   float(sp_up)   if sp_up   else None,
-                    "wan_ip":        uplink.get("ip") or dev.get("wan1", {}).get("ip"),
+                    "wan_ip":        uplink.get("ip") if sp_wan == "WAN" else None,
                     "timestamp":     ts,
                 })
 
@@ -1679,6 +1684,56 @@ class DataCollector:
             inserted = self._db.insert_wan_throughput(records, interval="hourly")
             if inserted:
                 logger.info("WAN throughput v2 [hourly]: {} horas, {} novas", len(records), inserted)
+
+    _speedtest_v2_ok = False
+    SPEEDTEST_CURSOR_KEY = "speedtest_v2_last_ms"
+
+    def _collect_speedtests(self) -> None:
+        """
+        Todos os speedtests do UDM, cada um com a sua WAN (o UDM testa as duas todo dia,
+        Vivo e Brisanet com ~1 min de diferença). Teste que falhou vem 0/0/0: não é
+        medição de velocidade e fica fora. Só processa o que é mais novo que o cursor;
+        na primeira vez percorre o histórico inteiro e corrige as linhas antigas.
+        """
+        try:
+            self._sync_speedtests()
+        except Exception as exc:
+            logger.warning("Speedtests do UDM não lidos: {}", exc)
+
+    def _sync_speedtests(self) -> None:
+        results = self._api.get_speedtest_results()
+        self._speedtest_v2_ok = results is not None
+        if not results:
+            return
+        try:
+            cursor = int(self._db.get_state(self.SPEEDTEST_CURSOR_KEY) or 0)
+        except ValueError:
+            cursor = 0
+        new = sorted((r for r in results if int(r.get("time") or 0) > cursor),
+                     key=lambda r: r["time"])
+        if not new:
+            return
+        details = ((self._agg_dashboard() or {}).get("wan") or {}).get("wan_details") or []
+        isp = {w.get("network_group"): (w.get("isp") or {}).get("name") for w in details}
+        counts: Dict[str, int] = {}
+        for r in new:
+            wan = r.get("wan_networkgroup")
+            down, up = r.get("download_mbps"), r.get("upload_mbps")
+            if wan in ("WAN", "WAN2") and (down or up):
+                outcome = self._db.upsert_speedtest_result({
+                    "timestamp":     datetime.utcfromtimestamp(r["time"] / 1000),
+                    "interface":     wan,
+                    "ping_ms":       float(r["latency_ms"]) if r.get("latency_ms") else None,
+                    "download_mbps": float(down) if down else None,
+                    "upload_mbps":   float(up) if up else None,
+                    "isp_name":      isp.get(wan),
+                })
+                counts[outcome] = counts.get(outcome, 0) + 1
+            cursor = max(cursor, int(r["time"]))
+        self._db.upsert_state(self.SPEEDTEST_CURSOR_KEY, str(cursor))
+        if counts.get("inserted") or counts.get("fixed"):
+            logger.info("Speedtests do UDM: {} novos, {} corrigidos",
+                        counts.get("inserted", 0), counts.get("fixed", 0))
 
     def _collect_wan_contract(self) -> None:
         """

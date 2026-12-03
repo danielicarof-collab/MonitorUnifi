@@ -11,19 +11,53 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from ui.components.theme import plotly_dark_layout, show_plotly, to_local
+from ui.components.theme import metric_card, plotly_dark_layout, show_plotly, to_local
+
+_WAN_ORDER = {"WAN": ("WAN1", 0), "WAN2": ("WAN2", 1)}
 
 
-def render_speedtest_charts(df: pd.DataFrame) -> None:
-    """Velocidade (3/5) + ping (2/5) lado a lado. Requer ≥2 medições."""
+def render_speedtest_by_wan(df: pd.DataFrame, key: str = "") -> None:
+    """
+    Um bloco por link (WAN1, WAN2): último teste em cartões + gráficos de 90 dias.
+    Os links nunca se misturam: o UDM testa os dois todo dia e as velocidades são
+    de contratos diferentes.
+    """
+    if "interface" not in df.columns:
+        df = df.assign(interface="WAN")
+    ifaces = sorted(df["interface"].fillna("WAN").unique(),
+                    key=lambda i: _WAN_ORDER.get(i, (i, 9))[1])
+    for iface in ifaces:
+        d = df[df["interface"].fillna("WAN") == iface].sort_values("timestamp")
+        label = _WAN_ORDER.get(iface, (iface, 9))[0]
+        isp = d["isp_name"].dropna().iloc[-1] if "isp_name" in d and d["isp_name"].notna().any() else None
+        name = f"{label} · {isp}" if isp else label
+        latest = d.iloc[-1]
+        when = to_local(pd.Series([latest["timestamp"]])).iloc[0].strftime("%d/%m %H:%M")
+        st.markdown(f"**{name}** — último teste {when}")
+        cols = st.columns(3)
+        for col, field, title, fmt, icon, color in (
+            (cols[0], "download_mbps", "Download", "{:.0f} Mbps", "⬇️", _DL_COLOR),
+            (cols[1], "upload_mbps",   "Upload",   "{:.0f} Mbps", "⬆️", _UL_COLOR),
+            (cols[2], "ping_ms",       "Ping",     "{:.0f} ms",   "📡", _PING_COLOR),
+        ):
+            v = latest.get(field)
+            with col:
+                st.markdown(metric_card(title, fmt.format(v) if pd.notna(v) else "—",
+                                        f"Último speedtest {label}", icon, color),
+                            unsafe_allow_html=True)
+        render_speedtest_charts(d, title_suffix=name)
+
+
+def render_speedtest_charts(df: pd.DataFrame, title_suffix: str = "") -> None:
+    """Velocidade (3/5) + ping (2/5) lado a lado, de UM link. Requer ≥2 medições."""
     if len(df) < 2:
         return
     plot_df = _speedtest_with_gaps(df)
     c1, c2 = st.columns([3, 2])
     with c1:
-        _speedtest_speed_chart(plot_df)
+        _speedtest_speed_chart(plot_df, title_suffix)
     with c2:
-        _speedtest_ping_chart(plot_df)
+        _speedtest_ping_chart(plot_df, title_suffix)
 
 
 # Paleta validada (skill dataviz, modo escuro, superfície #0d1117): download
@@ -33,7 +67,7 @@ def render_speedtest_charts(df: pd.DataFrame) -> None:
 _DL_COLOR   = "#2f9e8f"
 _UL_COLOR   = "#d97b2b"
 _PING_COLOR = "#3f8fe8"
-_SPEED_GAP  = pd.Timedelta(days=10)   # speedtest é semanal; buraco maior = sem medição
+_SPEED_GAP  = pd.Timedelta(days=10)   # até out/26 era semanal, hoje é diário; buraco maior = sem medição
 
 
 def _speedtest_with_gaps(df: pd.DataFrame) -> pd.DataFrame:
@@ -67,7 +101,7 @@ def _speedtest_layout(title: str) -> dict:
     return layout
 
 
-def _speedtest_speed_chart(d: pd.DataFrame) -> None:
+def _speedtest_speed_chart(d: pd.DataFrame, suffix: str = "") -> None:
     fig = go.Figure()
     for col, label, color, dash in (
         ("download_mbps", "↓ Download", _DL_COLOR, "solid"),
@@ -85,7 +119,7 @@ def _speedtest_speed_chart(d: pd.DataFrame) -> None:
             showarrow=False, xanchor="left", xshift=8,
             font={"color": "#c9d1d9", "size": 11},
         )
-    layout = _speedtest_layout("Velocidade do speedtest (Mbps) — últimos 90 dias")
+    layout = _speedtest_layout(f"Velocidade {suffix} (Mbps) — últimos 90 dias".replace("  ", " "))
     layout["yaxis"]["title"] = "Mbps"
     layout["legend"] = {"orientation": "h", "y": 1.12, "x": 1, "xanchor": "right",
                         "font": {"color": "#c9d1d9", "size": 11}}
@@ -93,14 +127,14 @@ def _speedtest_speed_chart(d: pd.DataFrame) -> None:
     show_plotly(fig)
 
 
-def _speedtest_ping_chart(d: pd.DataFrame) -> None:
+def _speedtest_ping_chart(d: pd.DataFrame, suffix: str = "") -> None:
     fig = go.Figure(go.Scatter(
         x=d["ts"], y=d["ping_ms"], name="Ping", mode="lines+markers", connectgaps=False,
         line={"color": _PING_COLOR, "width": 2},
         marker={"size": 8, "color": _PING_COLOR, "line": {"color": "#0d1117", "width": 2}},
         hovertemplate="Ping: <b>%{y:.0f} ms</b><extra></extra>",
     ))
-    layout = _speedtest_layout("Ping do speedtest (ms)")
+    layout = _speedtest_layout(f"Ping {suffix} (ms)".replace("  ", " "))
     layout["yaxis"]["title"] = "ms"
     layout["showlegend"] = False
     fig.update_layout(**layout)

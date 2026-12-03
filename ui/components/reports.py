@@ -24,13 +24,11 @@ from fpdf import FPDF
 from loguru import logger
 
 from src.database_manager import DatabaseManager
-from ui.components.speedtest_charts import (
-    render_speedtest_charts, _DL_COLOR, _UL_COLOR, _PING_COLOR,
-)
+from ui.components.speedtest_charts import render_speedtest_by_wan
 from ui.components.theme import (
     to_local,
     show_plotly,
-    alert_card, fmt_bytes, metric_card, plotly_dark_layout, section_header, info_box,
+    alert_card, fmt_bytes, plotly_dark_layout, section_header, info_box,
 )
 
 
@@ -469,28 +467,7 @@ def render(db: DatabaseManager) -> None:
             unsafe_allow_html=True,
         )
     else:
-        latest = speedtest_df.iloc[-1]
-        col_dl, col_ul, col_ping = st.columns(3)
-        with col_dl:
-            dl = latest.get("download_mbps")
-            st.markdown(
-                metric_card("Download", f"{dl:.1f} Mbps" if pd.notna(dl) else "—", "Último speedtest", "⬇️", _DL_COLOR),
-                unsafe_allow_html=True,
-            )
-        with col_ul:
-            ul = latest.get("upload_mbps")
-            st.markdown(
-                metric_card("Upload", f"{ul:.1f} Mbps" if pd.notna(ul) else "—", "Último speedtest", "⬆️", _UL_COLOR),
-                unsafe_allow_html=True,
-            )
-        with col_ping:
-            ping = latest.get("ping_ms")
-            st.markdown(
-                metric_card("Ping", f"{ping:.0f} ms" if pd.notna(ping) else "—", "Último speedtest", "📡", _PING_COLOR),
-                unsafe_allow_html=True,
-            )
-
-        render_speedtest_charts(speedtest_df)
+        render_speedtest_by_wan(speedtest_df)
 
         if st.button("Exportar Speedtest (CSV)", key="csv_speedtest"):
             st.download_button(
