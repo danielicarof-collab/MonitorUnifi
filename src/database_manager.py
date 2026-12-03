@@ -20,7 +20,7 @@ from src.models import (
     CollectionState, DPITraffic, FirewallBlock, Threat, VPNStatus, WANStatus,
     DeviceStat, NetworkStat, PortStat, SpeedtestResult,
     WANThroughput, FirewallRule, PortForward, DashboardStat, Alert, AgentInsight,
-    TrafficFlow, WanEvent,
+    TrafficFlow, WanEvent, KpiDaily, NetProbe,
 )
 from src.tomticket_client import maybe_open_ticket
 from src.notifier import notify_alert
@@ -2390,6 +2390,12 @@ class DatabaseManager:
             sess.commit()
             return len(new)
 
+    def get_kpi_daily(self) -> pd.DataFrame:
+        """Histórico permanente de KPIs (formato longo: day, metric, value). Ver src/kpi.py."""
+        with self._session() as sess:
+            rows = sess.query(KpiDaily.day, KpiDaily.metric, KpiDaily.value).all()
+        return pd.DataFrame([tuple(r) for r in rows], columns=["day", "metric", "value"])
+
     def get_wan_events(self, hours: int = 24 * 60, keys: Optional[List[str]] = None) -> pd.DataFrame:
         since = datetime.utcnow() - timedelta(hours=hours)
         with self._session() as sess:
@@ -2583,6 +2589,7 @@ class DatabaseManager:
             (WANThroughput,     "timestamp",   180),  # relatórios mensais dependem de alguns meses de histórico
             (DashboardStat,     "timestamp",   180),  # idem — usado no relatório PDF mensal
             (WanEvent,          "timestamp",   365),  # poucos eventos/mês; histórico longo de estabilidade dos links
+            (NetProbe,          "timestamp",   90),   # 4K/dia; o agregado diário fica em kpi_daily
             (AgentInsight,      "created_at",  180),
         ]
         for model, ts_col, retention in high_freq:
