@@ -29,6 +29,7 @@ class AuditEngine:
         self._db = db
         self._threshold = suspicious_threshold
         self._window = timedelta(minutes=suspicious_window_minutes)
+        self._rf_quiet_since: Dict[str, datetime] = {}   # alerta RF aberto → abaixo do limite desde
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -493,42 +494,78 @@ class AuditEngine:
     # RF Interference Detection (NEW)
     # ------------------------------------------------------------------
 
+    RF_WINDOW_MIN  = 30     # média móvel: TX retries oscila muito de minuto a minuto
+    RF_OPEN_PCT    = 20.0   # abre quando a média de alguma banda passa disto
+    RF_CLOSE_PCT   = 15.0   # e só fecha quando todas ficam abaixo disto (histerese)
+    RF_MIN_SAMPLES = 15     # ~metade das leituras esperadas na janela (1 a cada ~65 s)
+    RF_CLOSE_AFTER = timedelta(minutes=30)   # tempo seguido abaixo de RF_CLOSE_PCT para fechar
+
     def _detect_rf_interference(self) -> None:
         """
-        Detecta possível interferência de RF baseado em TX retries > 20%.
-        Gera alerta no NOC quando limites são ultrapassados.
+        Interferência de RF por AP, pela MÉDIA dos TX retries nos últimos 30 min.
+
+        A regra antiga olhava só a última leitura (> 20%) e abria/fechava o alerta
+        ~350 vezes por dia (alertas de ~2 min). Com média e histerese, um AP com
+        retries cronicamente altos fica com UM alerta aberto enquanto durar, e só
+        fecha depois de 30 min seguidos abaixo de 15% (em 3 dias reais: de ~140 para
+        ~3 aberturas/dia por AP). Poucas leituras na janela (AP reiniciando, coleta
+        falhou) mantêm o estado atual; nenhuma leitura fecha o alerta (não há o que
+        afirmar).
         """
         from sqlalchemy import text
-        query = text("""
-            SELECT device_mac, device_name, tx_retries_pct_24g, tx_retries_pct_5g, tx_retries_pct_6g
-            FROM device_stats
-            WHERE timestamp = (SELECT MAX(timestamp) FROM device_stats ds2 WHERE ds2.device_mac = device_stats.device_mac)
-            AND (tx_retries_pct_24g > 20 OR tx_retries_pct_5g > 20 OR tx_retries_pct_6g > 20)
-        """)
+        prefix = "infra:rf_interference:"
+        if not hasattr(self, "_rf_quiet_since"):
+            self._rf_quiet_since = {}
+        now = datetime.utcnow()
+        since = now - timedelta(minutes=self.RF_WINDOW_MIN)
         try:
             with self._db._engine.connect() as conn:
-                rows = conn.execute(query).fetchall()
-            prefix = "infra:rf_interference:"
+                rows = conn.execute(text("""
+                    SELECT device_mac, MAX(device_name), COUNT(*),
+                           AVG(tx_retries_pct_24g), AVG(tx_retries_pct_5g), AVG(tx_retries_pct_6g)
+                    FROM device_stats
+                    WHERE timestamp >= :since AND timestamp <= :now
+                      AND (tx_retries_pct_24g IS NOT NULL OR tx_retries_pct_5g IS NOT NULL
+                           OR tx_retries_pct_6g IS NOT NULL)
+                    GROUP BY device_mac
+                """), {"since": since, "now": now}).fetchall()
+                open_keys = {r[0] for r in conn.execute(text(
+                    "SELECT source_key FROM alerts WHERE is_active = 1 AND source_key LIKE :p"),
+                    {"p": prefix + "%"})}
             active_keys = set()
-            for device_mac, device_name, r24, r5, r6 in rows:
-                name  = device_name or device_mac
-                bands = []
-                if r24 and r24 > 20: bands.append(f"2.4GHz {r24:.0f}%")
-                if r5  and r5  > 20: bands.append(f"5GHz {r5:.0f}%")
-                if r6  and r6  > 20: bands.append(f"6GHz {r6:.0f}%")
-                if not bands:
-                    continue
+            for device_mac, device_name, n, r24, r5, r6 in rows:
                 key = f"{prefix}{device_mac}"
+                was_open = key in open_keys
+                if n < self.RF_MIN_SAMPLES:
+                    if was_open:
+                        active_keys.add(key)
+                    continue
+                limit = self.RF_CLOSE_PCT if was_open else self.RF_OPEN_PCT
+                bands = [f"{label} {v:.0f}%" for label, v in
+                         (("2.4GHz", r24), ("5GHz", r5), ("6GHz", r6))
+                         if v is not None and v > limit]
+                if not bands:
+                    if was_open:   # abaixo do limite: só fecha depois de RF_CLOSE_AFTER seguidos
+                        quiet_since = self._rf_quiet_since.setdefault(key, now)
+                        if now - quiet_since < self.RF_CLOSE_AFTER:
+                            active_keys.add(key)
+                    continue
+                self._rf_quiet_since.pop(key, None)
                 active_keys.add(key)
+                name = device_name or device_mac
                 self._db.upsert_alert(
                     source_key   = key,
                     severity     = "warning",
                     category     = "infrastructure",
                     title        = f"Interferência RF — {name}",
-                    message      = f"TX retries elevados: {', '.join(bands)}",
+                    message      = (f"TX retries elevados (média {self.RF_WINDOW_MIN} min): "
+                                    f"{', '.join(bands)}"),
                     entity       = device_mac,
                     entity_label = name,
                 )
+            for key in list(self._rf_quiet_since):
+                if key not in active_keys:
+                    self._rf_quiet_since.pop(key)
             self._db.resolve_stale_alerts_by_prefix(prefix, active_keys)
         except Exception as e:
             logger.debug("RF interference detection error: {}", e)
