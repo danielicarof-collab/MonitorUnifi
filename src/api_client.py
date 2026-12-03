@@ -771,6 +771,15 @@ class UniFiAPIClient:
             return None
         return body if isinstance(body, dict) and "client_usage_by_app" in body else None
 
+    def get_speedtest_results(self) -> Optional[List[Dict[str, Any]]]:
+        """
+        Histórico de speedtests do UDM, um item por teste e por WAN (v2, NÃO-OFICIAL):
+        {time (ms), wan_networkgroup ("WAN"/"WAN2"), interface_name, download_mbps,
+        upload_mbps, latency_ms}. None se o firmware não tiver o endpoint.
+        """
+        data = self._request_v2("/speedtest")
+        return data if isinstance(data, list) else None
+
     def get_aggregated_dashboard(self, history_seconds: int = 86400) -> Optional[Dict[str, Any]]:
         """
         Dashboard agregado da UI do UniFi Network (NÃO-OFICIAL, v2).
@@ -1027,15 +1036,6 @@ class UniFiAPIClient:
                 latency_avg, latency_min, latency_max, dropped_rate_avg, retries_rate_avg.
         """
         result = self._request("GET", "/stat/dashboard")
-        return result if isinstance(result, list) else []
-
-    def get_speedtest_results(self) -> List[Dict]:
-        """
-        Histórico de speedtests armazenados pelo UDM-Pro.
-
-        Endpoint: GET /stat/speed-test-result
-        """
-        result = self._request("GET", "/stat/speed-test-result")
         return result if isinstance(result, list) else []
 
     def get_ips_events(self, limit: int = 200) -> List[Dict]:

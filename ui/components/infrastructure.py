@@ -8,9 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.database_manager import DatabaseManager
-from ui.components.speedtest_charts import (
-    render_speedtest_charts, _DL_COLOR, _UL_COLOR, _PING_COLOR,
-)
+from ui.components.speedtest_charts import render_speedtest_by_wan
 from ui.components.theme import (
     show_plotly,
     fmt_bytes_rate, fmt_uptime, fmt_bytes,
@@ -55,7 +53,7 @@ def _load_device_history(_db: DatabaseManager, mac: str, hours: int) -> pd.DataF
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_speedtest_history(_db: DatabaseManager) -> pd.DataFrame:
-    # 90 dias: speedtest é semanal — com 30 dias o gráfico tinha só 2-4 pontos
+    # 90 dias: até out/26 o speedtest era semanal (30 dias davam 2-4 pontos)
     return _db.get_speedtest_history(days=90)
 
 
@@ -349,38 +347,14 @@ def _hw_temp_chart(h: pd.DataFrame, hours: int) -> None:
 # ------------------------------------------------------------------
 
 def _render_speedtest(db: DatabaseManager) -> None:
-    st.markdown(section_header("Speedtest ISP", "Velocidade e latência do link de internet", "🚀"), unsafe_allow_html=True)
+    st.markdown(section_header("Speedtest ISP", "Velocidade e latência de cada link de internet", "🚀"), unsafe_allow_html=True)
 
     df = _load_speedtest_history(db)
     if df.empty:
         st.info("Nenhum resultado de speedtest disponível ainda.")
         return
 
-    latest = df.iloc[-1]
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        dl = latest.get("download_mbps")
-        st.markdown(
-            metric_card("Download", f"{dl:.1f} Mbps" if dl else "—",
-                        "Último speedtest", "⬇️", _DL_COLOR),
-            unsafe_allow_html=True,
-        )
-    with col2:
-        ul = latest.get("upload_mbps")
-        st.markdown(
-            metric_card("Upload", f"{ul:.1f} Mbps" if ul else "—",
-                        "Último speedtest", "⬆️", _UL_COLOR),
-            unsafe_allow_html=True,
-        )
-    with col3:
-        ping = latest.get("ping_ms")
-        st.markdown(
-            metric_card("Ping", f"{ping:.0f} ms" if ping else "—",
-                        "Último speedtest", "📡", _PING_COLOR),
-            unsafe_allow_html=True,
-        )
-
-    render_speedtest_charts(df)
+    render_speedtest_by_wan(df)
 
 
 # ------------------------------------------------------------------
