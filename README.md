@@ -101,7 +101,7 @@ python run.py ui
 ### Produção (background)
 ```bash
 # Coletor em background
-nohup python run.py collect > data/collector.log 2>&1 &
+nohup python run.py collect > /dev/null 2>&1 &   # o coletor grava data/collector.log sozinho (rotação 10 MB)
 
 # Dashboard
 nohup python run.py ui > data/ui.log 2>&1 &
