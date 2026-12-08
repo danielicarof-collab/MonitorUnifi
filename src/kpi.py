@@ -27,6 +27,13 @@ MIN_COVERAGE_AVG = 50.0            # % do dia coletado para publicar médias
 MIN_COVERAGE_SUM = 80.0            # idem para totais e picos (parcial subestima)
 
 SWITCH_LIMIT_S = 15                # limite aceitável de comutação (diretoria)
+# Comutação "com link degradado": o UDM viu perda/latência na WAN1 até 2 min antes da
+# queda. Nesse caso o link segue fisicamente de pé e o UDM só troca depois que o
+# monitor de SLA falha por um tempo (02/12: 59 s), enquanto na queda direta troca em
+# segundos (11-25 s no histórico). Medidas separadas para a meta de 15 s valer só
+# para o que o UDM consegue detectar na hora.
+_DEGRADATION = {"ISP_PACKET_LOSS", "ISP_HIGH_LATENCY"}
+DEGRADED_LOOKBACK_S = 120
 
 Interval = Tuple[datetime, datetime]
 
@@ -125,19 +132,23 @@ def build_outages(events: List[Dict[str, Any]], now: datetime, recovered_at=None
     internet = subtract(down["WAN1"], subtract(backup, down["WAN2"]))
     # Comutação: do início da queda até o reserva assumir. Só quando a duração do UDM
     # é exata (<1 h); acima disso o início é o próprio evento e daria 0.
-    switch = []
+    switch, switch_degraded = [], []
     for s, f in down["WAN1"]:
         fo = [e["timestamp"] for e in by_wan["WAN1"]
               if e["key"] == "NETWORK_FAILED_OVER_TO_BACKUP_WAN" and s < e["timestamp"] <= f]
         if fo and (f - s).total_seconds() < 3600:
-            switch.append((s, (min(fo) - s).total_seconds()))
+            first = min(fo)
+            degraded = any(e["key"] in _DEGRADATION
+                           and s - timedelta(seconds=DEGRADED_LOOKBACK_S) <= e["timestamp"] <= first
+                           for e in by_wan["WAN1"])
+            (switch_degraded if degraded else switch).append((s, (first - s).total_seconds()))
     # Quedas do principal acima do limite de comutação em que o reserva nunca assumiu
     fo_all = [e["timestamp"] for e in by_wan["WAN1"]
               if e["key"] in ("NETWORK_FAILED_OVER_TO_BACKUP_WAN", _MOMENTARY)]
     no_failover = [s for s, f in down["WAN1"] if (f - s).total_seconds() > SWITCH_LIMIT_S
                    and not any(s <= t <= f + timedelta(seconds=60) for t in fo_all)]
     return {"down": down, "unknown": unknown, "internet": merge(internet), "switch": switch,
-            "no_failover": no_failover, "ongoing": ongoing}
+            "switch_degraded": switch_degraded, "no_failover": no_failover, "ongoing": ongoing}
 
 
 def _bounds(day: date) -> Interval:
@@ -229,6 +240,8 @@ class KpiEngine:
                 m[f"repairs_{w.lower()}"] = float(len(rep))
             sw = [sec for t, sec in outages["switch"] if s <= t < e]
             m["switch_s"], m["switches"] = sum(sw), float(len(sw))
+            sd = [sec for t, sec in outages.get("switch_degraded", []) if s <= t < e]
+            m["switch_deg_s"], m["switches_deg"] = sum(sd), float(len(sd))
 
         # Cobertura do próprio monitoramento: blocos de 5 min com ao menos 1 coleta
         slots = {int((_dt(t) - s).total_seconds() // 300) for (t,) in self._rows(

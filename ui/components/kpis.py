@@ -39,7 +39,7 @@ BOARD: Dict[str, Kpi] = {
     "avail_internet":   Kpi("Uptime da internet", "%", "🌐", 99.99, 99.5, dec=2),
     "avail_wan1":       Kpi("Uptime {WAN}", "%", "📶", 99.99, 99.5, dec=2),
     "avail_wan2":       Kpi("Uptime {WAN2}", "%", "📶", 99.99, 99.5, dec=2),
-    "switch":           Kpi("Tempo de comutação", "s", "🔀", 5, 15, False, dec=0, ratio=("switch_s", "switches")),
+    "switch":           Kpi("Tempo de comutação (queda direta)", "s", "🔀", 5, 15, False, dec=0, ratio=("switch_s", "switches")),
     "no_failover":      Kpi("Quedas sem o reserva assumir", "", "🚨", 0, 0, False, agg="sum", dec=0),
     "vpn_any":          Kpi("VPN: ao menos um túnel no ar", "%", "🔒", 99.99, 99.5, dec=2),
     "latency_wan1":     Kpi("Latência {WAN}", "ms", "⏱️", 30, 50, False),
@@ -56,6 +56,9 @@ CONTEXT: Dict[str, Kpi] = {
     "down_min_internet":  Kpi("Tempo sem internet", "min", "⏳", agg="sum", higher_better=False),
     "down_min_wan1":      Kpi("Tempo fora {WAN}", "min", "⏳", agg="sum", higher_better=False),
     "down_min_wan2":      Kpi("Tempo fora {WAN2}", "min", "⏳", agg="sum", higher_better=False),
+    # Sem meta: depende do critério de SLA do UDM, não da comutação em si (src/kpi.py)
+    "switch_degraded":    Kpi("Comutação com link degradado", "s", "🔀", higher_better=False, dec=0,
+                              ratio=("switch_deg_s", "switches_deg")),
     "gw_reboots":         Kpi("Reinícios do gateway", "", "🔄", agg="sum", higher_better=False, dec=0),
     "incidents_internet": Kpi("Interrupções da internet", "", "⚡", agg="sum", higher_better=False, dec=0),
     "bw_p95_down_wan1":   Kpi("Download {WAN} no pico", "Mbps", "⬇️", agg="max"),
@@ -254,6 +257,14 @@ def _chart(df: pd.DataFrame, metric: str, isp: dict) -> None:
     show_plotly(fig)
 
 
+def show_value(cur: pd.DataFrame, m: str) -> str:
+    """Valor formatado; indicador por ocorrência sem nenhuma no período diz isso, não "sem dados"."""
+    k, v = KPIS[m], aggregate(cur, m)
+    if v is None and _why_empty(m, k, cur):
+        return "sem ocorrência"
+    return fmt(v, k)
+
+
 def period_table(periods: Dict[str, pd.DataFrame], isp: dict) -> pd.DataFrame:
     rows = {}
     for label, g in periods.items():
@@ -261,7 +272,7 @@ def period_table(periods: Dict[str, pd.DataFrame], isp: dict) -> pd.DataFrame:
         for m, k in KPIS.items():
             n = int(g[m].notna().sum()) if m in g else 0
             partial = not k.ratio and 0 < n < len(g)
-            rows[label][_label(k, isp)] = fmt(aggregate(g, m), k) + (f" ({n}d)" if partial else "")
+            rows[label][_label(k, isp)] = show_value(g, m) + (f" ({n}d)" if partial else "")
     return pd.DataFrame(rows).rename_axis("Indicador").reset_index()
 
 
@@ -325,7 +336,12 @@ def render(db: DatabaseManager) -> None:
             "- **Uptime da internet**: % do tempo com internet. Conta como fora o tempo em que o link principal "
             "caiu e o reserva ainda não tinha assumido, ou em que os dois estavam fora, e os reinícios do gateway.\n"
             "- **Uptime por link**: eventos de queda e retorno registrados pelo UDM.\n"
-            "- **Tempo de comutação**: do início da queda do link principal até o reserva assumir, segundo o UDM.\n"
+            "- **Tempo de comutação (queda direta)**: do início da queda do link principal até o reserva "
+            "assumir, segundo o UDM, quando o link cai de uma vez. Meta de 15 s.\n"
+            "- **Comutação com link degradado**: o mesmo tempo, quando o UDM registrou perda de pacotes ou "
+            "latência alta no link principal até 2 min antes da queda. O link segue de pé e o UDM só troca "
+            "depois que o monitor de SLA falha por um tempo, então esse número reflete o critério configurado "
+            "no UDM, não a velocidade da troca. Informativo, sem meta.\n"
             "- **Latência e perda por link**: médias horárias medidas pelo UDM. Os destinos de teste de cada link "
             "podem ser diferentes, então os dois links não são diretamente comparáveis.\n"
             "- **Jitter**: variação da latência, que prejudica chamadas e vídeo. É a única medida que não vem do UDM, que não a fornece. É medida pelo servidor, pelo link em uso.\n"

@@ -32,7 +32,7 @@ MATRIX = (
     ("Perda de pacotes", None, "loss_wan1", "loss_wan2"),
     ("Uso de banda no pico", None, "bw_pct_wan1", "bw_pct_wan2"),
     ("MTTR", None, "mttr_wan1", "mttr_wan2"),
-    ("Tempo de comutação", "switch", None, None),
+    ("Tempo de comutação (queda direta)", "switch", None, None),
     ("Quedas sem o reserva assumir", "no_failover", None, None),
 )
 MAX_PERIODS = 6      # períodos nos gráficos de evolução, para os rótulos continuarem legíveis
@@ -148,7 +148,8 @@ def build_deck(periods: Dict[str, pd.DataFrame], choice: str, isp: dict, contrac
     _text(s, 8.4, 1.7, 4.3, 4.6, [
         f"Uptime da internet: {show('avail_internet')}",
         f"Interrupções da internet: {show('incidents_internet')}",
-        f"Comutação para o reserva: {show('switch')}",
+        f"Comutação para o reserva: {K.show_value(cur, 'switch')} na queda direta, "
+        f"{K.show_value(cur, 'switch_degraded')} com link degradado",
         f"Reinícios do gateway: {show('gw_reboots')}"], 18)
 
     s = _slide(prs, f"Perda de pacotes: {w1} {show('loss_wan1')} e {w2} {show('loss_wan2')}")
