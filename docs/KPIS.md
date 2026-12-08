@@ -17,7 +17,8 @@ Código: `src/kpi.py` (cálculo), `ui/components/kpis.py` (página e metas), tab
 | `latency_*`, `loss_*` | média das horas | `dashboard_stats` | 12 horas |
 | `gw_reboots` | reinícios do UDM (queda de `uptime_sec`); entram no tempo fora da internet | `device_stats`, `wan_status` | coleta após o dia |
 | `no_failover` | quedas da WAN1 >15 s sem evento de failover | `wan_events` | idem |
-| `switch_s` / `switches` | início da queda da WAN1 → evento de failover (quedas <1 h) | `wan_events` | 1 ocorrência |
+| `switch_s` / `switches` | queda direta: início da queda da WAN1 → evento de failover (quedas <1 h). Meta 15 s | `wan_events` | 1 ocorrência |
+| `switch_deg_s` / `switches_deg` | link degradado: idem, quando o UDM registrou perda ou latência alta na WAN1 até 2 min antes da queda. Sem meta: o tempo depende do critério de SLA do UDM (02/12: 59 s) | `wan_events` | 1 ocorrência |
 | `repair_min_*` / `repairs_*` | MTTR: duração total das quedas com fim conhecido e >0 s, no dia de início | `wan_events` | 1 ocorrência |
 | `jitter` | média de abs(RTT(i) − RTT(i−1)), 1 ping/s para 1.1.1.1 e 9.9.9.9 | `net_probe` | 50% do dia |
 | `bw_p95_down/up_wan1/2` | p95 da taxa por minuto (WAN1 = porta 9, WAN2 = porta 10), dias úteis 08h-18h | `port_stats` | 400 amostras |

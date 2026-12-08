@@ -145,6 +145,21 @@ def test_switch_time():
     assert o["switch"] == [(T, 60.0)]
 
 
+def test_switch_split_direct_vs_degraded():
+    # 02/12 real: perda às 07:45:16, queda calculada 07:45:19, failover 59 s depois → degradado
+    deg = build_outages([ev(-3, "ISP_PACKET_LOSS"), ev(59, "NETWORK_FAILED_OVER_TO_BACKUP_WAN"),
+                         ev(104, "NETWORK_WAN_RESTORED", 104)], S(9999))
+    assert deg["switch"] == [] and deg["switch_degraded"] == [(T, 59.0)]
+    # Perda de 10 min antes não torna degradada uma queda direta
+    old = build_outages([ev(-600, "ISP_PACKET_LOSS"), ev(14, "NETWORK_FAILED_OVER_TO_BACKUP_WAN"),
+                         ev(108, "NETWORK_WAN_RESTORED", 108)], S(9999))
+    assert old["switch"] == [(T, 14.0)] and old["switch_degraded"] == []
+    # Perda na WAN2 não conta para a WAN1
+    other = build_outages([ev(-3, "ISP_PACKET_LOSS", wan="WAN2"), ev(14, "NETWORK_FAILED_OVER_TO_BACKUP_WAN"),
+                           ev(108, "NETWORK_WAN_RESTORED", 108)], S(9999))
+    assert other["switch"] == [(T, 14.0)] and other["switch_degraded"] == []
+
+
 def test_probe_parse_and_jitter():
     from src.net_probe import jitter, parse
     out = ("64 bytes from 1.1.1.1: icmp_seq=1 ttl=5 time=10.0 ms\n64 bytes from 1.1.1.1: icmp_seq=2 ttl=5 time=14.0 ms\n"
