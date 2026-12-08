@@ -31,7 +31,8 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 LOG_FILE  = os.getenv("LOG_FILE", str(ROOT / "data" / "collector.log"))
 
 logger.remove()
-logger.add(sys.stderr, level=LOG_LEVEL, colorize=True,
+# Cores só em terminal (colorize=None detecta): sob o systemd a saída vai para o journal
+logger.add(sys.stderr, level=LOG_LEVEL, colorize=None,
            format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}")
 logger.add(LOG_FILE, level=LOG_LEVEL, rotation="10 MB", retention="30 days",
            format="{time:YYYY-MM-DD HH:mm:ss} | {level} | {message}")
