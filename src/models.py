@@ -563,3 +563,57 @@ class NetProbe(Base):
     received   = Column(Integer, nullable=False)
     rtt_avg_ms = Column(Float)
     jitter_ms  = Column(Float)      # média de |RTT(i) - RTT(i-1)| entre respostas consecutivas
+
+
+class NetflowClientMinute(Base):
+    """
+    Tráfego de internet por máquina e por minuto, do NetFlow/IPFIX do UDM (src/netflow.py).
+
+    Bytes já corrigidos pela amostragem (× samplingPopulation que o próprio UDM informa)
+    e rateados pelos minutos que cada fluxo durou. Só conta tráfego que cruza a WAN:
+    um lado IP privado (a máquina), o outro público. Validado em 2026-12-08 com
+    amostragem 1 em 2: total ≈ contador da WAN ±20% em blocos de 2 min.
+    bytes_down = internet → máquina; bytes_up = máquina → internet.
+    """
+    __tablename__ = "netflow_client_minute"
+
+    minute     = Column(DateTime, primary_key=True)        # início do minuto (UTC)
+    client_ip  = Column(String(45), primary_key=True)
+    wan        = Column(String(16), primary_key=True)      # "WAN"/"WAN2" (ou nome da interface)
+    client_mac = Column(String(17))
+    bytes_down = Column(BigInteger, nullable=False, default=0)
+    bytes_up   = Column(BigInteger, nullable=False, default=0)
+
+
+class NetflowClientHour(Base):
+    """Mesmo conteúdo de NetflowClientMinute por hora: histórico longo (180 dias)."""
+    __tablename__ = "netflow_client_hour"
+
+    hour       = Column(DateTime, primary_key=True)        # início da hora (UTC)
+    client_ip  = Column(String(45), primary_key=True)
+    wan        = Column(String(16), primary_key=True)
+    client_mac = Column(String(17))
+    bytes_down = Column(BigInteger, nullable=False, default=0)
+    bytes_up   = Column(BigInteger, nullable=False, default=0)
+
+
+class NetflowDestHour(Base):
+    """
+    Para onde cada máquina falou, por hora: IP público, porta de serviço e protocolo.
+    O NetFlow não traz domínio; a tela tenta nomear o IP pela amostra de traffic_flows.
+    Destinos com menos de NETFLOW_DEST_MIN_BYTES na hora são podados depois de fechada a hora.
+    """
+    __tablename__ = "netflow_dest_hour"
+
+    hour        = Column(DateTime, primary_key=True)
+    client_ip   = Column(String(45), primary_key=True)
+    remote_ip   = Column(String(45), primary_key=True)
+    remote_port = Column(Integer, primary_key=True)        # 0 quando o protocolo não tem porta
+    protocol    = Column(Integer, primary_key=True)        # 6 TCP, 17 UDP, 1 ICMP...
+    wan         = Column(String(16), primary_key=True)
+    bytes_down  = Column(BigInteger, nullable=False, default=0)
+    bytes_up    = Column(BigInteger, nullable=False, default=0)
+
+    __table_args__ = (
+        Index("ix_nfdh_client_hour", "client_ip", "hour"),
+    )

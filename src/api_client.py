@@ -780,6 +780,29 @@ class UniFiAPIClient:
         data = self._request_v2("/speedtest")
         return data if isinstance(data, list) else None
 
+    def get_netflow_setting(self) -> Optional[Dict[str, Any]]:
+        """
+        Configuração de NetFlow do site (v1 /rest/setting, chave "netflow"):
+        enabled, server, port, version (10 = IPFIX), sampling_mode ("hash"), sampling_rate
+        (1 em N; o UDM recusa 1 com 400 InvalidValue, aceita 2 — verificado 2026-12-08),
+        network_ids, refresh_rate, export_frequency.
+        """
+        for s in self._request("GET", "/rest/setting") or []:
+            if isinstance(s, dict) and s.get("key") == "netflow":
+                return s
+        return None
+
+    def set_netflow_sampling(self, rate: int) -> bool:
+        """Muda só sampling_rate (o resto da configuração fica igual). True se o UDM ficou com o valor."""
+        cur = self.get_netflow_setting()
+        if not cur or not cur.get("_id"):
+            return False
+        if cur.get("sampling_rate") == rate:
+            return True
+        self._request("PUT", f"/rest/setting/netflow/{cur['_id']}", json=dict(cur, sampling_rate=rate))
+        after = self.get_netflow_setting() or {}
+        return after.get("sampling_rate") == rate
+
     def get_aggregated_dashboard(self, history_seconds: int = 86400) -> Optional[Dict[str, Any]]:
         """
         Dashboard agregado da UI do UniFi Network (NÃO-OFICIAL, v2).

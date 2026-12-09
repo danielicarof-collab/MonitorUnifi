@@ -8,6 +8,8 @@ Commands:
   python run.py ui            Launch the Streamlit dashboard
   python run.py init-db       Create / migrate the database schema only
   python run.py diagnose      Test all API endpoints and show a full report
+  python run.py netflow       Receive the UDM NetFlow/IPFIX (UDP 2055) and store per-client usage
+  python run.py netflow-sampling N   Set the UDM NetFlow sampling to 1-in-N (2 = detailed, 512 = default)
 """
 from __future__ import annotations
 
@@ -285,6 +287,34 @@ def cmd_raw_dump() -> None:
     api.logout()
 
 
+def cmd_netflow() -> None:
+    """Serviço unifi-netflow: recebe o IPFIX do UDM e grava o uso de internet por máquina."""
+    from urllib.parse import urlparse
+    from src.netflow import run_service
+    db = _build_db()
+    host = urlparse(os.getenv("UNIFI_HOST", "")).hostname or os.getenv("UNIFI_HOST", "")
+    allowed = {h.strip() for h in os.getenv("NETFLOW_EXPORTERS", host).split(",") if h.strip()}
+    run_service(db, port=int(os.getenv("NETFLOW_PORT", "2055")),
+                bind=os.getenv("NETFLOW_BIND", "0.0.0.0"), allowed_exporters=allowed or None)
+
+
+def cmd_netflow_sampling() -> None:
+    """Muda a amostragem do NetFlow no UDM (só esse campo) e limpa a proteção de CPU."""
+    if len(sys.argv) < 3 or not sys.argv[2].isdigit():
+        print("Uso: python run.py netflow-sampling N   (2 = detalhado, 512 = padrão do UDM)")
+        sys.exit(1)
+    rate = int(sys.argv[2])
+    api = _build_api()
+    api.discover_site()
+    before = (api.get_netflow_setting() or {}).get("sampling_rate")
+    ok = api.set_netflow_sampling(rate)
+    print(f"Amostragem: 1 em {before} → {'1 em ' + str(rate) if ok else 'NÃO aceita pelo UDM'}")
+    if ok and rate < 512:
+        _build_db().upsert_state("netflow_guard", "")
+    api.logout()
+    sys.exit(0 if ok else 1)
+
+
 def cmd_ui() -> None:
     logger.info("Starting Streamlit dashboard…")
     app_path = str(ROOT / "ui" / "app.py")
@@ -315,6 +345,8 @@ COMMANDS = {
     "diagnose":     cmd_diagnose,
     "raw-dump":     cmd_raw_dump,
     "notify-test":  cmd_notify_test,
+    "netflow":      cmd_netflow,
+    "netflow-sampling": cmd_netflow_sampling,
 }
 
 if __name__ == "__main__":

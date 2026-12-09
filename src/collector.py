@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import schedule
 from loguru import logger
+from sqlalchemy import text as sql_text
 
 from src.api_client import UniFiAPIClient
 from src.audit_engine import AuditEngine
@@ -1214,6 +1215,7 @@ class DataCollector:
         if not devices:
             logger.debug("Nenhum dispositivo disponível para coleta de estatísticas")
             return
+        self._save_wan_ifnames(devices)
 
         ts = datetime.utcnow()
         speedtest_records: List[Dict] = []
@@ -2362,6 +2364,7 @@ class DataCollector:
             self._check_packet_loss_alerts,
             self._check_wan_loss_alerts,
             self._check_collector_health,
+            self._check_netflow,
         ):
             try:
                 check()
@@ -2940,6 +2943,100 @@ class DataCollector:
             )
         else:
             self._db.resolve_alert("system:collector")
+
+    def _save_wan_ifnames(self, devices: List[Dict]) -> None:
+        """Interface física de cada WAN do gateway ({"eth8": "WAN", "eth9": "WAN2"}), para o
+        serviço NetFlow (src/netflow.py) dizer por qual link passou cada fluxo."""
+        for dev in devices:
+            if dev.get("type") not in ("udm", "ugw", "uxg"):
+                continue
+            ifmap = {(dev.get(k) or {}).get("ifname"): label
+                     for k, label in (("wan1", "WAN"), ("wan2", "WAN2")) if (dev.get(k) or {}).get("ifname")}
+            if ifmap:
+                value = json.dumps(ifmap, sort_keys=True)
+                if value != getattr(self, "_wan_ifnames_saved", None):
+                    self._db.upsert_state("wan_ifnames", value)
+                    self._wan_ifnames_saved = value
+            return
+
+    # NetFlow (src/netflow.py, serviço unifi-netflow) ----------------------------------
+    NETFLOW_SAFE_RATE = 512        # amostragem padrão do UDM: carga mínima
+
+    def _check_netflow(self) -> None:
+        """
+        1) Saúde do serviço unifi-netflow: heartbeat parado ou UDM sem mandar pacotes.
+        2) Proteção de CPU: com a amostragem 1 em 2 o UDM processa metade das conexões.
+           Se a CPU média do UDM em 15 min passar de NETFLOW_CPU_GUARD_PCT (padrão 60%),
+           volta a amostragem para 1 em 512 e abre um alerta. Não volta sozinho para 1 em 2:
+           alguém confere o motivo e roda `python run.py netflow-sampling 2`.
+        """
+        hb_raw = self._db.get_state("netflow_heartbeat")
+        if hb_raw:
+            hb = json.loads(hb_raw)
+            now = datetime.utcnow()
+            age = (now - datetime.fromisoformat(hb["ts"])).total_seconds() / 60
+            last_pkt = hb.get("last_packet")
+            pkt_age = (now - datetime.fromisoformat(last_pkt)).total_seconds() / 60 if last_pkt else None
+            if age > 10:
+                self._db.upsert_alert(
+                    source_key="system:netflow", severity="warning", category="system",
+                    title=f"Coletor NetFlow parado — último registro há {int(age)} min",
+                    message="O serviço unifi-netflow não grava há mais de 10 min. Sem ele a tela "
+                            "'Uso por máquina' para de atualizar. Verifique: systemctl status unifi-netflow.")
+            elif pkt_age is None or pkt_age > 15:
+                self._db.upsert_alert(
+                    source_key="system:netflow", severity="warning", category="system",
+                    title="UDM não está enviando NetFlow",
+                    message="O serviço unifi-netflow está no ar, mas não recebe pacotes do UDM há "
+                            f"{'mais de 15' if pkt_age is None else int(pkt_age)} min. Confira em Settings "
+                            "do UniFi se o NetFlow está ativo e apontando para este servidor, porta 2055.")
+            else:
+                self._db.resolve_alert("system:netflow")
+        self._netflow_cpu_guard()
+
+    def _netflow_cpu_guard(self) -> None:
+        limit = float(os.getenv("NETFLOW_CPU_GUARD_PCT", "60"))
+        if limit <= 0:
+            return
+        tripped = self._db.get_state("netflow_guard")
+        now = time.time()
+        if tripped:
+            # Já reduzido: só confere (a cada 10 min) se alguém restaurou a amostragem
+            if now < getattr(self, "_nf_guard_next_check", 0):
+                return
+            self._nf_guard_next_check = now + 600
+            cfg = self._api.get_netflow_setting() or {}
+            if (cfg.get("sampling_rate") or self.NETFLOW_SAFE_RATE) < self.NETFLOW_SAFE_RATE:
+                self._db.upsert_state("netflow_guard", "")
+                self._db.resolve_alert("system:netflow_cpu")
+            return
+        with self._db._engine.connect() as conn:
+            row = conn.execute(sql_text(
+                "SELECT AVG(cpu_utilization_pct), COUNT(*) FROM device_stats "
+                "WHERE device_model LIKE 'UDM%' AND timestamp >= :t"),
+                {"t": (datetime.utcnow() - pd.Timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")}).fetchone()
+        avg, n = (row[0], row[1]) if row else (None, 0)
+        if avg is None or n < 10 or avg < limit:
+            return
+        cfg = self._api.get_netflow_setting() or {}
+        rate = cfg.get("sampling_rate")
+        if not cfg.get("enabled") or not rate or rate >= self.NETFLOW_SAFE_RATE:
+            return
+        ok = self._api.set_netflow_sampling(self.NETFLOW_SAFE_RATE)
+        self._db.upsert_state("netflow_guard", json.dumps(
+            {"ts": datetime.utcnow().isoformat(timespec="seconds"), "from_rate": rate, "cpu": round(avg, 1)}))
+        self._db.upsert_alert(
+            source_key="system:netflow_cpu", severity="warning", category="system",
+            title=(f"NetFlow reduzido para 1 em {self.NETFLOW_SAFE_RATE} — CPU do UDM em {avg:.0f}%"
+                   if ok else f"CPU do UDM em {avg:.0f}% — falhou ao reduzir o NetFlow"),
+            message=(f"CPU média do UDM nos últimos 15 min: {avg:.1f}% (limite {limit:.0f}%). "
+                     f"A amostragem do NetFlow estava em 1 em {rate} e "
+                     + ("foi voltada para 1 em 512 para aliviar o roteador. Enquanto isso, a tela "
+                        "'Uso por máquina' fica imprecisa. Depois de verificar a causa: "
+                        "python run.py netflow-sampling 2" if ok else
+                        "a mudança automática falhou — reduza manualmente em Settings do UniFi.")))
+        logger.warning("NetFlow: CPU do UDM {:.1f}% ≥ {:.0f}% — amostragem 1 em {} → 512 ({})",
+                       avg, limit, rate, "ok" if ok else "FALHOU")
 
     def _check_security_alerts(self) -> None:
         self._db.clear_stale_suspicious(max_age_days=7)
