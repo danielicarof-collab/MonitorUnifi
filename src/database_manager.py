@@ -6,6 +6,7 @@ All timestamps are stored as UTC.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +22,7 @@ from src.models import (
     DeviceStat, NetworkStat, PortStat, SpeedtestResult,
     WANThroughput, FirewallRule, PortForward, DashboardStat, Alert, AgentInsight,
     TrafficFlow, WanEvent, KpiDaily, NetProbe,
+    NetflowClientMinute, NetflowClientHour, NetflowDestHour,
 )
 from src.tomticket_client import maybe_open_ticket
 from src.notifier import notify_alert
@@ -2599,6 +2601,135 @@ class DatabaseManager:
             rule.log       = bool(data.get("log", False))
             sess.commit()
 
+    # ------------------------------------------------------------------
+    # NetFlow — uso de internet por máquina (src/netflow.py)
+    # ------------------------------------------------------------------
+
+    def _netflow_names(self) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """Nome amigável por MAC e por IP (último IP visto de cada cliente)."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT mac, ip, COALESCE(NULLIF(name, ''), NULLIF(hostname, ''), mac) "
+                "FROM clients ORDER BY last_seen")).fetchall()
+        by_mac = {r[0]: r[2] for r in rows if r[0]}
+        by_ip = {r[1]: r[2] for r in rows if r[1]}      # ordem por last_seen: o mais recente vence
+        return by_mac, by_ip
+
+    @staticmethod
+    def _netflow_table(hours: int) -> Tuple[str, str]:
+        return ("netflow_client_minute", "minute") if hours <= 48 else ("netflow_client_hour", "hour")
+
+    def get_netflow_clients(self, hours: int = 24) -> pd.DataFrame:
+        """
+        Uso de internet por máquina nas últimas N horas (NetFlow, já corrigido pela amostragem).
+        Colunas: client, client_ip, client_mac, bytes_down, bytes_up, bytes_total, + uma coluna
+        de total por link (WAN, WAN2...).
+        """
+        table, col = self._netflow_table(hours)
+        since = (datetime.utcnow() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        df = pd.read_sql(text(
+            f"SELECT client_ip, MAX(client_mac) AS client_mac, wan, SUM(bytes_down) AS bytes_down, "
+            f"SUM(bytes_up) AS bytes_up FROM {table} WHERE {col} >= :since "
+            f"GROUP BY client_ip, wan"), self._engine, params={"since": since})
+        cols = ["client", "client_ip", "client_mac", "bytes_down", "bytes_up", "bytes_total"]
+        if df.empty:
+            return pd.DataFrame(columns=cols)
+        df["bytes_total"] = df["bytes_down"] + df["bytes_up"]
+        # Registro gravado antes de o coletor publicar o mapa de links fica com o nome da
+        # interface (eth8): traduz na leitura com o mapa atual.
+        try:
+            ifmap = json.loads(self.get_state("wan_ifnames") or "{}")
+        except ValueError:
+            ifmap = {}
+        df["wan"] = df["wan"].map(lambda w: ifmap.get(w, w))
+        by_wan = df.pivot_table(index="client_ip", columns="wan", values="bytes_total",
+                                aggfunc="sum", fill_value=0)
+        out = df.groupby("client_ip").agg(client_mac=("client_mac", "max"), bytes_down=("bytes_down", "sum"),
+                                          bytes_up=("bytes_up", "sum"), bytes_total=("bytes_total", "sum"))
+        out = out.join(by_wan).reset_index()
+        by_mac, by_ip = self._netflow_names()
+        out["client"] = [by_mac.get(m) or by_ip.get(ip) or ip
+                         for m, ip in zip(out["client_mac"], out["client_ip"])]
+        wans = sorted(by_wan.columns)
+        return out[cols + wans].sort_values("bytes_total", ascending=False).reset_index(drop=True)
+
+    def get_netflow_series(self, hours: int = 24, top: int = 8) -> pd.DataFrame:
+        """
+        Série temporal de bytes por máquina (top N pelo total; o resto como "Outros").
+        Bucket: 5 min até 24 h, 1 h acima. Colunas: ts (UTC), client, bytes.
+        """
+        table, col = self._netflow_table(hours)
+        since = (datetime.utcnow() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        df = pd.read_sql(text(
+            f"SELECT {col} AS ts, client_ip, MAX(client_mac) AS client_mac, "
+            f"SUM(bytes_down + bytes_up) AS bytes FROM {table} WHERE {col} >= :since "
+            f"GROUP BY {col}, client_ip"), self._engine, params={"since": since})
+        if df.empty:
+            return pd.DataFrame(columns=["ts", "client", "bytes"])
+        df["ts"] = pd.to_datetime(df["ts"], format="mixed")
+        df["ts"] = df["ts"].dt.floor("5min" if hours <= 24 else "1h")
+        tops = df.groupby("client_ip")["bytes"].sum().nlargest(top).index
+        by_mac, by_ip = self._netflow_names()
+        macs = df.groupby("client_ip")["client_mac"].max()
+        name = {ip: by_mac.get(macs.get(ip)) or by_ip.get(ip) or ip for ip in tops}
+        df["client"] = df["client_ip"].map(name).fillna("Outros")
+        return df.groupby(["ts", "client"], as_index=False)["bytes"].sum()
+
+    def get_netflow_destinations(self, hours: int = 24, client_ip: Optional[str] = None,
+                                 limit: int = 20) -> pd.DataFrame:
+        """
+        Destinos (IP público + porta) com mais bytes. O NetFlow não traz domínio: o nome vem,
+        quando existe, da amostra traffic_flows do próprio UDM para o mesmo IP.
+        """
+        since = (datetime.utcnow() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        where, params = "hour >= :since", {"since": since, "limit": limit}
+        if client_ip:
+            where += " AND client_ip = :ip"
+            params["ip"] = client_ip
+        df = pd.read_sql(text(
+            "SELECT remote_ip, remote_port, protocol, SUM(bytes_down) AS bytes_down, "
+            "SUM(bytes_up) AS bytes_up, SUM(bytes_down + bytes_up) AS bytes_total, "
+            "COUNT(DISTINCT client_ip) AS clients "
+            f"FROM netflow_dest_hour WHERE {where} GROUP BY remote_ip, remote_port, protocol "
+            "ORDER BY bytes_total DESC LIMIT :limit"), self._engine, params=params)
+        if df.empty:
+            return pd.DataFrame(columns=["destination", "remote_ip", "remote_port", "protocol",
+                                         "bytes_down", "bytes_up", "bytes_total", "clients"])
+        ips = list(df["remote_ip"].unique())
+        marks = ",".join(f":ip{i}" for i in range(len(ips)))
+        with self._engine.connect() as conn:
+            dom = dict(conn.execute(text(
+                f"SELECT dst_ip, dst_domain FROM traffic_flows WHERE dst_ip IN ({marks}) "
+                "AND dst_domain IS NOT NULL AND dst_domain != '' ORDER BY timestamp"),
+                {f"ip{i}": ip for i, ip in enumerate(ips)}).fetchall())
+        df["destination"] = [dom.get(ip, ip) for ip in df["remote_ip"]]
+        df["protocol"] = df["protocol"].map({6: "TCP", 17: "UDP", 1: "ICMP", 58: "ICMPv6"}).fillna(
+            df["protocol"].astype(str))
+        return df[["destination", "remote_ip", "remote_port", "protocol",
+                   "bytes_down", "bytes_up", "bytes_total", "clients"]]
+
+    def get_netflow_coverage(self, hours: int = 24) -> Optional[float]:
+        """
+        Soma do NetFlow ÷ contador da WAN (wan_throughput horário) nas horas fechadas do
+        período. ~1,0 = o NetFlow está vendo o tráfego todo; None sem dados nos dois lados.
+        """
+        now_h = datetime.utcnow().replace(minute=0, second=0, microsecond=0)
+        a = (now_h - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        b = now_h.strftime("%Y-%m-%d %H:%M:%S")
+        with self._engine.connect() as conn:
+            hours_nf = {r[0][:13]: r[1] for r in conn.execute(text(
+                "SELECT hour, SUM(bytes_down + bytes_up) FROM netflow_client_hour "
+                "WHERE hour >= :a AND hour < :b GROUP BY hour"), {"a": a, "b": b})}
+            hours_wan = {r[0][:13]: r[1] for r in conn.execute(text(
+                "SELECT timestamp, SUM(rx_bytes + tx_bytes) FROM wan_throughput "
+                "WHERE interval = 'hourly' AND timestamp >= :a AND timestamp < :b "
+                "GROUP BY timestamp"), {"a": a, "b": b})}
+        both = [h for h in hours_nf if hours_wan.get(h)]
+        if not both:
+            return None
+        return sum(hours_nf[h] for h in both) / sum(hours_wan[h] for h in both)
+
+
     def apply_data_retention(self, days: int = 90) -> Dict[str, int]:
         """
         Remove registros mais antigos que N dias das tabelas de alta frequência.
@@ -2630,6 +2761,10 @@ class DatabaseManager:
             (DashboardStat,     "timestamp",   180),  # idem — usado no relatório PDF mensal
             (WanEvent,          "timestamp",   365),  # poucos eventos/mês; histórico longo de estabilidade dos links
             (NetProbe,          "timestamp",   90),   # 4K/dia; o agregado diário fica em kpi_daily
+            # NetFlow (src/netflow.py): minuto para o detalhe recente, hora para o histórico
+            (NetflowClientMinute, "minute",    7),
+            (NetflowClientHour,   "hour",      180),
+            (NetflowDestHour,     "hour",      14),
             (AgentInsight,      "created_at",  180),
         ]
         for model, ts_col, retention in high_freq:

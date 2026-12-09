@@ -51,6 +51,6 @@ def test_noc_loads_without_exception():
 
 if __name__ == "__main__":
     test_dashboard_pages_load_without_exception()
-    print("OK: dashboard (8 páginas) carregou sem exceção")
+    print("OK: todas as páginas do dashboard carregaram sem exceção")
     test_noc_loads_without_exception()
     print("OK: NOC carregou sem exceção")

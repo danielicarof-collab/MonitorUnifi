@@ -1,0 +1,21 @@
+[Unit]
+Description=UniFi Intelligence Hub — NetFlow (uso de internet por máquina)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/unifi-hub/unifi-intelligence-hub
+EnvironmentFile=/home/unifi-hub/unifi-intelligence-hub/.env
+ExecStart=/home/unifi-hub/unifi-intelligence-hub/.venv/bin/python run.py netflow
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Log no journal (journalctl -u unifi-netflow) e em data/collector.log, como o coletor.
+
+[Install]
+WantedBy=multi-user.target

@@ -98,6 +98,15 @@ python run.py ui
 # Acesse: http://localhost:8501
 ```
 
+### NetFlow — uso de internet por máquina
+```bash
+# Recebe o NetFlow/IPFIX do UDM (UDP 2055) e alimenta a tela "Uso por máquina".
+python run.py netflow
+python run.py netflow-sampling 2    # amostragem 1 em 2 no UDM (validada); 512 = padrão
+```
+Em produção roda como `unifi-netflow.service` (unidade em `deploy/`). Detalhes, validação
+e proteção de CPU do UDM: [docs/NETFLOW.md](docs/NETFLOW.md).
+
 ### Produção (background)
 ```bash
 # Coletor em background

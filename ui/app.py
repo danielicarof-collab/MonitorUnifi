@@ -19,7 +19,7 @@ import streamlit as st
 from loguru import logger
 
 from src.database_manager import DatabaseManager
-from ui.components import overview, violators, security, reports, devices, infrastructure, flows, wan_quality, kpis
+from ui.components import overview, violators, security, reports, devices, infrastructure, flows, wan_quality, kpis, netflow_usage
 from ui.components.theme import inject_css
 
 st.set_page_config(
@@ -107,6 +107,7 @@ def _sidebar(db: DatabaseManager) -> str:
             "📶  Qualidade WAN":  "wan_quality",
             "🚫  Infratores":     "violators",
             "🛡️  Segurança":      "security",
+            "💻  Uso por máquina": "netflow_usage",
             "🌊  Flows":          "flows",
             "📊  Relatórios":     "reports",
         }
@@ -194,6 +195,8 @@ def main() -> None:
         violators.render(db)
     elif page.endswith("Segurança"):
         security.render(db)
+    elif page.endswith("Uso por máquina"):
+        netflow_usage.render(db)
     elif page.endswith("Flows"):
         flows.render(db)
     elif page.endswith("Relatórios"):
