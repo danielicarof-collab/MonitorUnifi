@@ -3,7 +3,7 @@ Visão Geral — WAN, KPIs, distribuição de dispositivos, largura de banda, te
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -395,14 +395,15 @@ def _render_wan_trend(df: pd.DataFrame) -> None:
 # ── WAN uptime gauge ──────────────────────────────────────────────────────────
 
 def _render_uptime_gauge(db: DatabaseManager) -> None:
-    now  = datetime.utcnow()
+    now  = datetime.utcnow() - timedelta(hours=3)   # mês local, como os KPIs
     data = _load_wan_uptime(db, now.year, now.month)
-    pct  = data.get("uptime_pct")
+    pct  = data.get("internet_pct")
 
-    _section(f"WAN AVAILABILITY — {now.strftime('%B %Y').upper()}", "Based on collected snapshots", _C["green"])
+    _section(f"DISPONIBILIDADE DA INTERNET — {now:%m/%Y}",
+             "Mesmo cálculo dos KPIs do board (eventos do UDM, dias fechados)", _C["green"])
 
     if pct is None:
-        st.info("Dados insuficientes para este mês.")
+        st.info("Ainda não há dia fechado com disponibilidade calculada neste mês.")
         return
 
     bar_color = _C["green2"] if pct >= 99 else (_C["amber2"] if pct >= 95 else _C["red2"])
@@ -447,8 +448,11 @@ def _render_uptime_gauge(db: DatabaseManager) -> None:
        font-family:'JetBrains Mono',monospace;">{value}</div>
 </div>"""
         st.markdown(
-            _stat("SAMPLES COLLECTED", data.get("total_samples","—"), _C["text2"]) +
-            _stat("SAMPLES ONLINE",    data.get("up_samples","—"),    _C["green2"]) +
+            _stat("DIAS MEDIDOS", data.get("days_measured", "—"), _C["text2"]) +
+            _stat("VIVO / BRISANET",
+                  f"{data.get('uptime_pct') or '—'}% / {data.get('wan2_pct') or '—'}%", _C["green2"]) +
+            (_stat("QUEDAS SEM DURAÇÃO CONHECIDA", data["unknown_outages"], _C["amber2"])
+             if data.get("unknown_outages") else "") +
             _stat("AVG LATENCY",       f"{data.get('avg_latency_ms','—')} ms" if data.get("avg_latency_ms") else "—", _C["blue2"]),
             unsafe_allow_html=True,
         )

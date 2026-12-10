@@ -82,7 +82,7 @@ def _detect_anomalies(ctx: Dict[str, Any]) -> list[str]:
     # Latência média
     avg_lat = ctx.get("latency_avg_ms")
     if avg_lat and avg_lat > _ANOMALY_THRESHOLDS["latency_ms"]:
-        anomalies.append(f"Latência média da rede: {avg_lat}ms")
+        anomalies.append(f"Latência média do link principal (1h): {avg_lat}ms")
 
     return anomalies
 

@@ -162,10 +162,16 @@ def evaluate(cur: pd.DataFrame, m: str) -> tuple[Optional[float], str, str, str]
     total = lambda c: int(cur[c].sum()) if c in cur else 0
     note = ""
     if m.startswith(("avail_", "mttr_")):
-        n = total("unknown_" + m.split("_")[1]) if m != "avail_internet" else 0
+        # Queda da Vivo sem duração conhecida pode ter sido falta de internet
+        n = total("unknown_" + ("wan1" if m == "avail_internet" else m.split("_")[1]))
         note = f"{n} queda(s) sem duração conhecida" if n else ""
     elif m == "switch" and total("no_failover"):
         note = f"{total('no_failover')} queda(s) sem o reserva assumir"
+    # Indicador diário com dias sem dado no período não pode ficar verde
+    days = int(cur[m].notna().sum()) if m in cur else 0
+    if not k.ratio and v is not None and days < len(cur):
+        miss = f"dados em {days} de {len(cur)} dia(s)"
+        note = f"{note}; {miss}" if note else miss
     if note and txt.startswith("✔"):
         txt, color = "⚠ Incompleto", WARN_COLOR
     return v, txt, color, note
@@ -215,7 +221,6 @@ def _cards(cur: pd.DataFrame, prev: pd.DataFrame, isp: dict, kpis: Dict[str, Kpi
     for i in range(0, len(items), 4):
         for col, (m, k) in zip(st.columns(4), items[i:i + 4]):
             v, txt, color, note = evaluate(cur, m)
-            days = int(cur[m].notna().sum()) if m in cur else 0
             parts = [txt, note]
             biggest = "repair_max_" + m.split("_")[-1]
             if m.startswith("mttr_") and v is not None and biggest in cur:
@@ -226,8 +231,8 @@ def _cards(cur: pd.DataFrame, prev: pd.DataFrame, isp: dict, kpis: Dict[str, Kpi
                 parts.append(_why_empty(m, k, cur))
             if v is not None:
                 n = int(cur[k.ratio[1]].sum()) if k.ratio else 0
-                parts += [_delta(cur, prev, m, k), f"{n} ocorrência(s)" if k.ratio else
-                          (f"{days} de {len(cur)} dia(s) com dados" if days < len(cur) else "")]
+                # dias faltando já vêm na ressalva de evaluate()
+                parts += [_delta(cur, prev, m, k), f"{n} ocorrência(s)" if k.ratio else ""]
             col.markdown(metric_card(_label(k, isp), fmt(v, k), " · ".join(p for p in parts if p), k.icon, color),
                          unsafe_allow_html=True)
 

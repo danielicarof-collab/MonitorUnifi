@@ -36,6 +36,9 @@ _DEGRADATION = {"ISP_PACKET_LOSS", "ISP_HIGH_LATENCY"}
 DEGRADED_LOOKBACK_S = 120
 
 Interval = Tuple[datetime, datetime]
+# Até 10/12/2026 o coletor gravava na linha WAN, com o link caído, o uptime do GATEWAY
+# (dias) e availability nula. Leitura legítima sem availability tem uptime pequeno.
+_TRUSTED_UPTIME = "(availability IS NOT NULL OR uptime < 86400)"
 
 
 def _dt(v: Any) -> datetime:
@@ -82,46 +85,116 @@ _CLOSING = {"NETWORK_WAN_RESTORED", "NETWORK_RETURNED_FROM_BACKUP_WAN", "NETWORK
 _OPENING = {"NETWORK_WAN_FAILED", "NETWORK_FAILED_OVER_TO_BACKUP_WAN"}
 
 
-def build_outages(events: List[Dict[str, Any]], now: datetime, recovered_at=None) -> Dict[str, Any]:
+def build_outages(events: List[Dict[str, Any]], now: datetime, recovered_at=None,
+                  down_readings: Optional[Dict[str, List[datetime]]] = None,
+                  first_back=None) -> Dict[str, Any]:
     """
     Reconstrói as quedas a partir dos eventos do UDM.
 
-    Eventos de fim trazem DURATION: queda = [timestamp - duração, timestamp].
+    Eventos de fim trazem DURATION: queda = [timestamp - duração, timestamp]. O início
+    recua até o evento de abertura (FAILED, FAILED_OVER ou failover TEMPORARY) e até a
+    leitura "down" do coletor que o antecede: o UDM às vezes informa só a parte final
+    (03/12: WAN2 "down" às 18:32:11, FAILED 18:32:52, RESTORED 18:34:04 com 21 s).
     Um evento de início sem fim, se for o último do link, vale até o retorno achado
     por `recovered_at(wan_id, ts)` ou até agora; se houver eventos posteriores, a
     duração é desconhecida: conta como incidente, sem somar tempo.
+    O failover TEMPORARY sozinho vale até o uptime do link zerar na 1ª leitura seguinte
+    (volta comprovada, até 10 min e antes do próximo evento); sem essa prova, é queda sem
+    duração conhecida. Ele NÃO conta como o reserva ter assumido: em 10/12 o ping do hub
+    perdeu 250-306 s nessas trocas, o que só bate com a internet fora a queda inteira.
     """
     down: Dict[str, List[Interval]] = {"WAN1": [], "WAN2": []}
     unknown: Dict[str, List[datetime]] = {"WAN1": [], "WAN2": []}
     backup: List[Interval] = []
     ongoing: List[Interval] = []
+    readings = down_readings or {}
     by_wan = {w: sorted((e for e in events if e["wan_id"] == w), key=lambda e: e["timestamp"])
               for w in down}
     for wan, evs in by_wan.items():
+        closes = [e for e in evs if e["key"] in _CLOSING and e["key"] != _MOMENTARY]
+        links = [e for e in evs if e["key"] in _OPENING | _CLOSING]
+
+        def next_event(ts):
+            return min((x["timestamp"] for x in links if x["timestamp"] > ts), default=None)
+
+        # 1) TEMPORARY: fantasma (repete a duração do retorno anterior) é descartado;
+        #    com volta comprovada pelo uptime vira queda própria; o resto pode abrir a próxima.
+        opener_ts = [e["timestamp"] for e in evs if e["key"] in _OPENING]
         for e in evs:
-            if e["key"] in _CLOSING:
-                ts, dur = e["timestamp"], 0 if e["key"] == _MOMENTARY else e["duration_s"] or 0
-                start = ts - timedelta(seconds=dur)
-                # Acima de 1h o UDM trunca DURATION para horas cheias (47h49 → 47h):
-                # nesse caso o evento de início, até 1h antes, é o instante real.
-                if dur >= 3600:
-                    start = min([o["timestamp"] for o in evs if o["key"] in _OPENING
-                                 and start - timedelta(hours=1) <= o["timestamp"] <= start] or [start])
-                down[wan].append((start, ts))
-        for e in evs:
-            ts = e["timestamp"]
-            if e["key"] not in _OPENING or any(
-                    s - timedelta(seconds=180) <= ts <= f + timedelta(seconds=5) for s, f in down[wan]):
+            if e["key"] != _MOMENTARY:
                 continue
+            ts, dur = e["timestamp"], e["duration_s"]
+            if dur and any(c["duration_s"] == dur and timedelta(0) <= ts - c["timestamp"] <= timedelta(seconds=300)
+                           for c in closes):
+                continue
+            nxt = next_event(ts)
+            # 1ª leitura depois do evento: se o uptime não zerou, não há volta comprovada
+            back = (first_back or recovered_at)(wan, ts) if (first_back or recovered_at) else None
+            if back is not None and back <= ts:
+                back = None
+            raw_next = [c["timestamp"] - timedelta(seconds=c["duration_s"] or 0)
+                        for c in closes if c["timestamp"] > ts]
+            if back and back - ts <= timedelta(minutes=10) and (nxt is None or back <= nxt + timedelta(seconds=5)) \
+                    and (not raw_next or back < min(raw_next)):
+                down[wan].append((ts, back))
+            else:
+                opener_ts.append(ts)
+        opener_ts.sort()
+
+        # 2) Eventos de fim
+        for e in closes:
+            ts, dur = e["timestamp"], e["duration_s"] or 0
+            start = ts - timedelta(seconds=dur)
+            # Abertura do mesmo incidente: depois do fim anterior e até 3 min antes do início
+            # calculado. Acima de 1 h o UDM trunca DURATION para horas cheias (47h49 → 47h):
+            # a janela vai a 1 h, mas nunca antes do fim da queda anterior.
+            lo = start - (timedelta(hours=1) if dur >= 3600 else timedelta(seconds=180))
+            prev = [c["timestamp"] for c in closes if c["timestamp"] <= start]
+            prev += [f for s0, f in down[wan] if f <= start]
+            if prev:
+                lo = max(lo, max(prev))
+            start = min([t for t in opener_ts if lo < t <= start] or [start])
+            down[wan].append((start, ts))
+
+        # 3) Leituras "down" do coletor logo antes de uma queda adiantam o início
+        if readings.get(wan):
+            fixed = []
+            for s0, f in merge(down[wan]):
+                before = [t for t in readings[wan] if s0 - timedelta(seconds=180) <= t < s0
+                          and not any(t < c["timestamp"] <= s0 for c in closes)]
+                fixed.append((min(before), f) if before else (s0, f))
+            down[wan] = fixed
+
+        # 4) Aberturas sem fim. Aberturas seguidas sem fim entre elas (FAILED e, segundos
+        #    depois, FAILED_OVER) são o mesmo incidente.
+        groups: List[List[datetime]] = []
+        for ts in [e["timestamp"] for e in evs if e["key"] in _OPENING]:
+            if any(s0 - timedelta(seconds=180) <= ts <= f + timedelta(seconds=5) for s0, f in down[wan]):
+                continue
+            if groups and (ts - groups[-1][-1]).total_seconds() <= 180 and not any(
+                    groups[-1][-1] < c["timestamp"] <= ts for c in closes):
+                groups[-1].append(ts)
+            else:
+                groups.append([ts])
+        for g in groups:
+            first, last = g[0], g[-1]
             # Há evento posterior do mesmo link que não fecha este: fim desconhecido.
             # Não usar uptime aqui: ele pode refletir um reboot semanas depois.
-            if any(x["timestamp"] > ts and x["key"] in (_OPENING | _CLOSING) for x in evs):
-                unknown[wan].append(ts)
+            if any(x["timestamp"] > last for x in links) or any(
+                    e["key"] == _MOMENTARY and e["timestamp"] > last for e in evs):
+                unknown[wan].append(first)
                 continue
-            back = recovered_at(wan, ts) if recovered_at else None
-            down[wan].append((ts, back or now))
+            back = recovered_at(wan, first) if recovered_at else None
+            down[wan].append((first, back or now))
             if not back:
-                ongoing.append((ts, now))
+                ongoing.append((first, now))
+        # TEMPORARY sem prova de volta e fora de qualquer queda: incidente sem duração
+        for ts in opener_ts:
+            if ts in [e["timestamp"] for e in evs if e["key"] == _MOMENTARY] and not any(
+                    s0 - timedelta(seconds=5) <= ts <= f + timedelta(seconds=5) for s0, f in down[wan]) \
+                    and ts not in unknown[wan]:
+                unknown[wan].append(ts)
+        unknown[wan].sort()
         down[wan] = merge(down[wan])
     # Períodos em que o tráfego realmente saiu pelo link reserva
     for e in by_wan["WAN1"]:
@@ -143,8 +216,7 @@ def build_outages(events: List[Dict[str, Any]], now: datetime, recovered_at=None
                            for e in by_wan["WAN1"])
             (switch_degraded if degraded else switch).append((s, (first - s).total_seconds()))
     # Quedas do principal acima do limite de comutação em que o reserva nunca assumiu
-    fo_all = [e["timestamp"] for e in by_wan["WAN1"]
-              if e["key"] in ("NETWORK_FAILED_OVER_TO_BACKUP_WAN", _MOMENTARY)]
+    fo_all = [e["timestamp"] for e in by_wan["WAN1"] if e["key"] == "NETWORK_FAILED_OVER_TO_BACKUP_WAN"]
     no_failover = [s for s, f in down["WAN1"] if (f - s).total_seconds() > SWITCH_LIMIT_S
                    and not any(s <= t <= f + timedelta(seconds=60) for t in fo_all)]
     return {"down": down, "unknown": unknown, "internet": merge(internet), "switch": switch,
@@ -172,18 +244,28 @@ class KpiEngine:
         iface = "WAN" if wan == "WAN1" else "WAN2"
         for t, up in self._rows(
                 "SELECT timestamp, uptime FROM wan_status WHERE interface=:i AND timestamp>:t "
-                "AND uptime IS NOT NULL AND availability IS NOT NULL ORDER BY timestamp LIMIT 20000",
+                f"AND uptime IS NOT NULL AND {_TRUSTED_UPTIME} ORDER BY timestamp LIMIT 20000",
                 i=iface, t=ts):
             back = _dt(t) - timedelta(seconds=int(up))
             if back > ts:
                 return back
         return None
 
+    def _first_back(self, wan: str, ts: datetime) -> Optional[datetime]:
+        """Instante de volta dado pela 1ª leitura confiável após ts (pode ser <= ts: não zerou)."""
+        r = self._rows("SELECT timestamp, uptime FROM wan_status WHERE interface=:i AND timestamp>:t "
+                       f"AND uptime IS NOT NULL AND {_TRUSTED_UPTIME} ORDER BY timestamp LIMIT 1",
+                       i="WAN" if wan == "WAN1" else "WAN2", t=ts)
+        return _dt(r[0][0]) - timedelta(seconds=int(r[0][1])) if r else None
+
     def _outages(self, now: datetime) -> Tuple[Dict[str, Any], Optional[datetime]]:
         evs = [{"timestamp": _dt(t), "wan_id": w, "key": k, "duration_s": d} for t, w, k, d in
                self._rows("SELECT timestamp, wan_id, key, duration_s FROM wan_events ORDER BY timestamp")]
         first = evs[0]["timestamp"] if evs else None
-        out = build_outages(evs, now, self._recovered_at)
+        readings = {"WAN1": [], "WAN2": []}
+        for t, i in self._rows("SELECT timestamp, interface FROM wan_status WHERE status='down' ORDER BY timestamp"):
+            readings["WAN1" if i == "WAN" else "WAN2"].append(_dt(t))
+        out = build_outages(evs, now, self._recovered_at, readings, self._first_back)
         # Reinício do gateway derruba tudo e não gera evento de link
         out["reboots"] = self._reboots()
         out["internet"] = merge(out["internet"] + out["reboots"])
@@ -204,7 +286,9 @@ class KpiEngine:
             backs = [_dt(t) - timedelta(seconds=int(u)) for t, u in self._rows(
                 "SELECT timestamp, uptime FROM wan_status WHERE timestamp>=:b AND timestamp<:l AND uptime>0",
                 b=boot, l=_dt(t1) + timedelta(minutes=30))]
-            back = min((b for b in backs if b > boot), default=_dt(t1))
+            # Volta a até 20 s do boot = uptime do GATEWAY gravado na linha da WAN pelo
+            # coletor antigo (até 10/12/2026), não a volta do link.
+            back = min((b for b in backs if b > boot + timedelta(seconds=20)), default=_dt(t1))
             out.append((t0 if (boot - t0).total_seconds() <= 300 else boot, back))
         return out
 
