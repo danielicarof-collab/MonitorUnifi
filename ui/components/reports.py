@@ -209,7 +209,9 @@ def generate_pdf(
     stats = db.get_summary_stats(days=30)
     wan   = db.get_wan_uptime_stats(year, month)
 
+    # Mesmo número dos KPIs do board (dias fechados, eventos do UDM)
     uptime_str = f"{wan['uptime_pct']}%" if wan["uptime_pct"] is not None else "N/D"
+    internet_str = f"{wan['internet_pct']}%" if wan["internet_pct"] is not None else "N/D"
     pdf.kpi_row([
         ("Disponibilidade WAN",        uptime_str),
         ("Bloqueios (30 dias)",        str(stats["total_blocks"])),
@@ -223,7 +225,10 @@ def generate_pdf(
         f"Durante o mês de {period}, a rede registrou {stats['total_blocks']} tentativas de acesso "
         f"bloqueadas oriundas de {stats['unique_violators']} dispositivos distintos. "
         f"O sistema de detecção de ameaças (IPS/IDS) registrou {stats['total_threats']} eventos. "
-        f"A disponibilidade do link WAN principal foi de {uptime_str}. "
+        f"A disponibilidade da internet foi de {internet_str} e a do link WAN principal de {uptime_str} "
+        f"({wan['days_measured']} dia(s) fechado(s) medido(s)"
+        + (f"; {wan['unknown_outages']} queda(s) sem duração conhecida" if wan["unknown_outages"] else "")
+        + "). "
         f"Há {stats.get('online_devices', 0)} dispositivo(s) online no momento da geração.",
         ln=True,
     )
@@ -246,9 +251,9 @@ def generate_pdf(
 
     uptime_table = pd.DataFrame([{
         "Mês":                    period,
-        "Amostras Totais":        wan["total_samples"],
-        "Amostras Online":        wan["up_samples"],
-        "Disponibilidade (%)":    wan["uptime_pct"] or "N/D",
+        "Dias medidos":           wan["days_measured"],
+        "Internet (%)":           wan["internet_pct"] or "N/D",
+        "WAN principal (%)":      wan["uptime_pct"] or "N/D",
         "Latência Média (ms)":    wan["avg_latency_ms"] or "N/D",
     }])
     pdf.data_table(uptime_table, col_widths=[38, 35, 35, 42, 40])

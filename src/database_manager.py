@@ -883,51 +883,31 @@ class DatabaseManager:
         self, year: int, month: int
     ) -> Dict[str, Any]:
         """
-        Compute WAN uptime percentage for a calendar month.
-        We count samples where status == 'ok' vs total samples.
+        Disponibilidade do mês (calendário local), a MESMA dos KPIs do board: média dos dias
+        fechados de kpi_daily (src/kpi.py, a partir dos eventos do UDM). Antes contava
+        leituras com status "ok" de wan_status, que ficava "ok" durante quedas (99,992% em
+        12/2026 com quedas reais) — dois números diferentes para a mesma pergunta.
         """
-        start = datetime(year, month, 1)
-        # last day of month
-        if month == 12:
-            end = datetime(year + 1, 1, 1)
-        else:
-            end = datetime(year, month + 1, 1)
-
-        with self._session() as sess:
-            total = (
-                sess.query(func.count(WANStatus.id))
-                .filter(WANStatus.timestamp >= start, WANStatus.timestamp < end)
-                .scalar()
-            ) or 0
-
-            up = (
-                sess.query(func.count(WANStatus.id))
-                .filter(
-                    WANStatus.timestamp >= start,
-                    WANStatus.timestamp < end,
-                    WANStatus.status == "ok",
-                )
-                .scalar()
-            ) or 0
-
-            avg_latency = (
-                sess.query(func.avg(WANStatus.latency_ms))
-                .filter(
-                    WANStatus.timestamp >= start,
-                    WANStatus.timestamp < end,
-                    WANStatus.status == "ok",
-                )
-                .scalar()
-            )
-
-        uptime_pct = round((up / total * 100), 3) if total > 0 else None
+        first = f"{year:04d}-{month:02d}-01"
+        nxt = f"{year + (month == 12):04d}-{month % 12 + 1:02d}-01"
+        with self._engine.connect() as c:
+            rows = c.execute(text(
+                "SELECT metric, AVG(value), COUNT(value), SUM(value) FROM kpi_daily WHERE day>=:a AND day<:b "
+                "AND metric IN ('avail_wan1','avail_wan2','avail_internet','latency_wan1',"
+                "'unknown_wan1','unknown_wan2','down_min_internet') GROUP BY metric"),
+                {"a": first, "b": nxt}).fetchall()
+        m = {k: (avg, n, tot) for k, avg, n, tot in rows}
+        pct = lambda k: round(m[k][0], 3) if k in m and m[k][1] else None
+        lat = m.get("latency_wan1", (None,))[0]
         return {
-            "year":        year,
-            "month":       month,
-            "total_samples": total,
-            "up_samples":  up,
-            "uptime_pct":  uptime_pct,
-            "avg_latency_ms": round(avg_latency, 1) if avg_latency else None,
+            "year": year, "month": month,
+            "days_measured": m.get("avail_wan1", (0, 0))[1],
+            "uptime_pct": pct("avail_wan1"),            # link principal (WAN1)
+            "wan2_pct": pct("avail_wan2"),
+            "internet_pct": pct("avail_internet"),
+            "down_min_internet": round(m["down_min_internet"][2], 1) if "down_min_internet" in m else None,
+            "unknown_outages": int(sum(m[k][2] or 0 for k in ("unknown_wan1", "unknown_wan2") if k in m)),
+            "avg_latency_ms": round(lat, 1) if lat else None,
         }
 
     def get_latest_wan_status(self) -> pd.DataFrame:
@@ -3041,10 +3021,12 @@ class DatabaseManager:
                 .scalar()
             ) or 0
 
-            # Latência média 1h — usa wan_status (melhor resolução que dashboard_stats)
+            # Latência média 1h do link principal (WAN), só leituras com o link de pé.
+            # Antes misturava WAN e WAN2 numa média só.
             avg_lat = (
                 sess.query(func.avg(WANStatus.latency_ms))
-                .filter(WANStatus.timestamp >= cutoff_1h)
+                .filter(WANStatus.timestamp >= cutoff_1h, WANStatus.interface == "WAN",
+                        WANStatus.status == "ok", WANStatus.availability.isnot(None))
                 .scalar()
             )
 

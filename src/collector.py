@@ -237,12 +237,19 @@ class DataCollector:
         )
 
         # Build supplemental data from /stat/device wan1/wan2 fields
+        # wan1/wan2 do gateway são POR INTERFACE. Já o subsistema "wan" da health API
+        # descreve a WAN ATIVA: com a Vivo fora (10/12/2026) ele trazia IP, latência e
+        # status "ok" da Brisanet, e o coletor gravava isso como se fosse a Vivo.
         device_wan: Dict[str, Dict] = {}
+        link_state: Dict[str, str] = {}   # last_wan_status: {"WAN": "online", ...}
         for dev in devices:
             for iface_key, label in (("wan1", "WAN"), ("wan2", "WAN2")):
                 wan_data = dev.get(iface_key)
                 if isinstance(wan_data, dict) and wan_data:
                     device_wan[label] = wan_data
+            lws = dev.get("last_wan_status")
+            if isinstance(lws, dict):
+                link_state.update({k: str(v).lower() for k, v in lws.items() if v})
 
         saved_ifaces: set = set()
         try:
@@ -261,17 +268,11 @@ class DataCollector:
                 (s for s in health_data if s.get("subsystem", "").lower() == sub_key),
                 wan_sub if iface_label == "WAN" else {},
             )
-            if not sub_data and iface_label == "WAN":
-                continue
-
             dev_wan = device_wan.get(iface_label, {})
 
             # Uptime/downtime do link — usa a fonte por-interface (uptime_stats.<IFACE>).
-            # gw_uptime (uptime do GATEWAY, não do link) só serve de fallback de exibição
-            # para o WAN principal. NUNCA usar gw_uptime para decidir status do WAN2: o
-            # gateway continua "up" mesmo com o link secundário totalmente caído, e usar
-            # gw_uptime como proxy fazia WAN2 aparecer sempre "ok" mesmo desligado — bug
-            # crítico corrigido em 2026-07-17 (link Alares reportado online estando morto).
+            # gw_uptime (uptime do GATEWAY) nunca entra: o gateway continua de pé com o link
+            # caído (WAN2/Alares em 2026-07-17; Vivo em 2026-12-10 aparecia "ok").
             iface_stats    = uptime_stats.get(iface_label) or {}
             iface_uptime   = iface_stats.get("uptime")
             iface_downtime = iface_stats.get("downtime")
@@ -285,38 +286,39 @@ class DataCollector:
             except (TypeError, ValueError):
                 availability = None
 
-            # Latência: monitors (uptime_stats) → www.latency → device
+            state = link_state.get(iface_label)   # "online" / "offline" / None
+            # Link fora: estado do gateway, cabo/porta sem link, ou uptime_stats só com downtime.
+            link_down = ((state is not None and state != "online") or dev_wan.get("up") is False
+                         or (not iface_uptime and iface_downtime is not None))
+
+            # Fontes por interface primeiro. O subsistema "wan" descreve a WAN ATIVA; só vale
+            # como dado da interface em firmware que separa "wan"/"wan2" em subsistemas.
+            own = has_iface_data or bool(dev_wan) or state is not None
+            per_iface_sub = any(x.get("subsystem", "").lower() == "wan2" for x in health_data)
+            if not per_iface_sub and iface_label == "WAN":
+                sub_data = {}
+            if not own and not sub_data:
+                continue  # interface sem nenhum dado (não configurada/adotada)
             latency = (
                 iface_stats.get("latency_average")
-                or sub_data.get("latency")
                 or dev_wan.get("latency")
                 or dev_wan.get("latency_ms")
-                or (www_sub.get("latency") if iface_label == "WAN" else None)
+                or (None if own else sub_data.get("latency"))
             )
+            wan_ip = dev_wan.get("ip") or dev_wan.get("wan_ip") or (None if own else sub_data.get("wan_ip"))
 
-            wan_ip = sub_data.get("wan_ip") or dev_wan.get("ip")
-            # Para WAN2: se não há subsistema próprio mas há dados em uptime_stats
-            if iface_label == "WAN2" and not wan_ip:
-                wan_ip = dev_wan.get("ip") or dev_wan.get("wan_ip")
-
-            if iface_label == "WAN":
-                # Subsistema "wan" da health API é a fonte primária e confiável de status.
-                wan_uptime = iface_uptime or gw_uptime
-                status = sub_data.get("status") or ("ok" if wan_uptime else "unknown")
+            if link_down:
+                status, wan_uptime, latency = "down", None, None
+            elif iface_uptime:
+                status, wan_uptime = "ok", iface_uptime
+            elif not own:
+                # Firmware antigo com subsistema próprio por interface ("wan" e "wan2").
+                # O uptime do gateway nunca vira uptime do link.
+                wan_uptime = None
+                status = sub_data.get("status") or "unknown"
             else:
-                # WAN2 não tem subsistema próprio nesta versão de firmware — a única fonte
-                # confiável é uptime_stats.WAN2. Presença de "downtime" é prova positiva de
-                # link caído.
-                wan_uptime = iface_uptime
-                if iface_uptime:
-                    status = "ok"
-                elif iface_downtime is not None:
-                    status = "down"
-                else:
-                    status = sub_data.get("status") or "unknown"
-
-            if not wan_ip and not has_iface_data:
-                continue  # sem dados para esta interface (não configurada/adotada)
+                wan_uptime = None
+                status = "ok" if state == "online" else "unknown"
 
             logger.info(
                 "WAN {}: status={} uptime={}s latency={}ms ip={} availability={}",
@@ -328,8 +330,8 @@ class DataCollector:
                 "status":       status,
                 "uptime":       wan_uptime,
                 "latency":      latency,
-                "rx_bytes":     sub_data.get("rx_bytes-r") or dev_wan.get("rx_bytes-r"),
-                "tx_bytes":     sub_data.get("tx_bytes-r") or dev_wan.get("tx_bytes-r"),
+                "rx_bytes":     dev_wan.get("rx_bytes-r") if dev_wan else sub_data.get("rx_bytes-r"),
+                "tx_bytes":     dev_wan.get("tx_bytes-r") if dev_wan else sub_data.get("tx_bytes-r"),
                 "wan_ip":       wan_ip,
                 "availability": availability,
                 "packet_loss_pct": loss_by_iface.get(iface_label),

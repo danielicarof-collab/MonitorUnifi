@@ -132,9 +132,11 @@ def build_deck(periods: Dict[str, pd.DataFrame], choice: str, isp: dict, contrac
             if m is None:
                 _cell(tb.cell(r, c), "", MUTED, fill=fill)
                 continue
-            stt = K.evaluate(cur, m)[1]
+            _, stt, _, note = K.evaluate(cur, m)
+            days = int(cur[m].notna().sum()) if m in cur else 0
+            part = f" ({days} de {len(cur)} d)" if not K.KPIS[m].ratio and days < len(cur) else ""
             txt = "sem ocorrência" if val(m) is None and K._why_empty(m, K.KPIS[m], cur) else (
-                f"{stt[0]} {show(m)}" if val(m) is not None else "sem dados")
+                f"{stt[0]} {show(m)}{part}" if val(m) is not None else "sem dados")
             _cell(tb.cell(r, c), txt, STATUS.get(stt[0], INK), True, fill)
         k = K.KPIS[next(m for m in metrics if m)]
         op = "≥" if k.higher_better else "≤"
@@ -142,7 +144,9 @@ def build_deck(periods: Dict[str, pd.DataFrame], choice: str, isp: dict, contrac
         _cell(tb.cell(r, 5), f"{op} {K.fmt(k.warn, k)}", MUTED, fill=fill, size=12)
     _text(s, 0.6, 6.5, 12.1, 0.6, ["✔ ideal ou na meta   ⚠ aceitável ou incompleto   ✖ fora da meta"], 12, MUTED)
 
-    s = _slide(prs, f"A empresa ficou {show('down_min_internet')} sem internet no período")
+    gap = K.evaluate(cur, "avail_internet")[3]
+    s = _slide(prs, f"A empresa ficou {show('down_min_internet')} sem internet no período"
+               + (f" (medição incompleta: {gap})" if gap else ""))
     _chart(s, 0.6, 7.4, "Minutos fora por período", periods,
            {w1: "down_min_wan1", w2: "down_min_wan2"}, 1)
     _text(s, 8.4, 1.7, 4.3, 4.6, [

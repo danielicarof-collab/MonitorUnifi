@@ -55,7 +55,12 @@ Se o contrato mudar, os últimos 10 dias são refeitos com o novo valor. O Power
 
 Testes: `.venv/bin/python test_kpi.py`. Rollback: reverter as mudanças e reiniciar coletor e dashboard; a tabela `kpi_daily` pode ficar.
 - `speedtest_results` grava como WAN o último teste do UDM, que pode ser da WAN2; por isso velocidade não é KPI.
-- `NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY` conta como incidente sem tempo: a duração dele repete a da queda anterior.
+- Início da queda = o mais cedo entre (fim − DURATION), o evento de abertura do mesmo incidente (até 3 min antes, ou 1 h se a duração vier truncada, nunca antes do fim da queda anterior) e a leitura "down" do coletor logo antes. Em 03/12 o UDM informou 21 s para uma queda da WAN2 de ~2 min.
+- `NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY`: a DURATION dele não é usada (às vezes repete a da queda anterior: esse caso é descartado). Sozinho, vale do evento até o uptime do link zerar na leitura seguinte (até 10 min); sem essa prova vira queda sem duração conhecida ("Incompleto"). Não conta como o reserva ter assumido: em 10/12 o ping do hub perdeu 250-306 s nessas trocas.
+- Uptime da internet fica "Incompleto" com queda da WAN1 sem duração conhecida; qualquer indicador diário com dias sem dado no período também (página e PowerPoint mostram "N de M dias").
+- A Visão Geral e o PDF "Relatório Gerencial" usam os mesmos números (`get_wan_uptime_stats` lê `kpi_daily`). Antes contavam leituras "ok" de `wan_status` (99,992% em 12/2026).
+- Até 10/12/2026 o coletor gravava na linha WAN os dados da WAN ativa durante quedas da Vivo (IP, latência e status da Brisanet, uptime do gateway). Corrigido; as linhas antigas ficam até a retenção e o cálculo as ignora.
+- VPN é % das leituras (~70 s): quedas de túnel de menos de 1 min (ex.: 09/12) não aparecem.
 - Queda >1 h iniciada por evento de failover: a comutação conta como 0 s. Margem do uptime: 1 a 2 min/mês.
 - Queda sem duração conhecida, ou sem failover, impede o verde no indicador afetado ("Incompleto").
 - Períodos: uptime, perda, latência = média dos dias; uso de banda = pior dia; MTTR e comutação = média por ocorrência.

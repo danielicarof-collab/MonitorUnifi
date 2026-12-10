@@ -2,6 +2,7 @@
 Testes dos KPIs executivos (src/kpi.py). SQLite temporário, nunca o de produção.
 Rodar: .venv/bin/python test_kpi.py
 """
+import io
 import os
 import tempfile
 from datetime import date, datetime, timedelta
@@ -10,7 +11,7 @@ from sqlalchemy import text
 
 from src.database_manager import DatabaseManager
 from src.kpi import KpiEngine, build_outages, seconds_in, subtract
-from src.models import DeviceStat, NetworkStat, WANStatus, VPNStatus, WanEvent
+from src.models import DeviceStat, KpiDaily, NetworkStat, WANStatus, VPNStatus, WanEvent
 
 T = datetime(2026, 12, 2, 10, 45, 0)
 S = lambda n: T + timedelta(seconds=n)
@@ -119,6 +120,8 @@ def test_gateway_reboot_counts_as_outage():
             for n, up in ((0, 5000), (60, 5060), (240, 100), (300, 160)):      # boot em T+140
                 s.add(DeviceStat(timestamp=S(n), device_mac="x", device_model="UDMPRO", uptime_sec=up))
             s.add(WANStatus(timestamp=S(240), interface="WAN", status="ok", uptime=40))   # WAN volta em T+200
+            # leitura antiga contaminada: uptime do gateway gravado na WAN (boot T+140)
+            s.add(WANStatus(timestamp=S(250), interface="WAN", status="ok", uptime=108))
             s.commit()
         assert KpiEngine(db)._reboots() == [(S(60), S(200))]
 
@@ -128,7 +131,10 @@ def test_missed_failover_and_phantom_duration():
     assert o["no_failover"] == [T] and o["switch"] == []
     o = build_outages([ev(22, "NETWORK_WAN_FAILED_TEMPORARY", 22),
                        ev(72, "NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY", 22)], S(9999))
-    assert total(o["down"]["WAN1"]) == 22 and not o["no_failover"]
+    # o TEMPORARY fantasma (repete os 22 s) não soma tempo nem vira incidente; e não prova que o
+    # reserva assumiu: a internet fica fora os 22 s, então é queda sem failover (coerente)
+    assert total(o["down"]["WAN1"]) == 22 and not o["unknown"]["WAN1"]
+    assert total(o["internet"]) == 22 and o["no_failover"] == [T]
 
 
 def test_incomplete_is_never_green():
@@ -223,6 +229,90 @@ def test_deck_matches_page():
     cells = [c.text for sh in prs.slides[1].shapes if sh.has_table for r in sh.table.rows for c in r.cells]
     assert "⚠ 99,90%" in cells and "✖ 2,20%" in cells and "sem ocorrência" in cells
     assert "WAN1 700/300 Mbps" in cells and "WAN2 1000 Mbps" in cells
+
+
+def test_outage_starts_at_opening_event_and_down_reading():
+    # 03/12 real (WAN2): "down" às 18:32:11, FAILED 18:32:52, RESTORED 18:34:04 com 21 s
+    evs = [ev(41, "NETWORK_WAN_FAILED", wan="WAN2"), ev(113, "NETWORK_WAN_RESTORED", 21, "WAN2")]
+    assert total(build_outages(evs, S(9999))["down"]["WAN2"]) == 72
+    o = build_outages(evs, S(9999), down_readings={"WAN2": [S(0), S(67)]})
+    assert total(o["down"]["WAN2"]) == 113 and not o["unknown"]["WAN2"]
+    # abertura de um incidente anterior (já fechado) não estica a queda seguinte
+    o = build_outages([ev(0, "NETWORK_WAN_FAILED"), ev(30, "NETWORK_WAN_RESTORED", 30),
+                       ev(100, "NETWORK_WAN_RESTORED", 20)], S(9999))
+    assert total(o["down"]["WAN1"]) == 50
+
+
+def test_truncated_outage_ignores_earlier_flap():
+    # flap de 30 s em T, queda real de 1h05 começando em T+40min; UDM informa 3600 s
+    start, end = 2400, 2400 + 3900
+    o = build_outages([ev(0, "NETWORK_WAN_FAILED", wan="WAN2"), ev(30, "NETWORK_WAN_RESTORED", 30, "WAN2"),
+                       ev(start, "NETWORK_WAN_FAILED", wan="WAN2"),
+                       ev(end, "NETWORK_WAN_RESTORED", 3600, "WAN2")], S(99999))
+    assert total(o["down"]["WAN2"]) == 30 + 3900
+
+
+def test_temporary_failover_needs_proof_of_return():
+    tmp = [ev(0, "NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY", 0)]
+    # uptime do link zerou na leitura seguinte: queda até a volta
+    o = build_outages(tmp, S(9999), first_back=lambda w, t: S(26))
+    assert total(o["down"]["WAN1"]) == 26 and not o["unknown"]["WAN1"] and o["no_failover"] == [T]
+    # uptime não zerou (link não caiu de fato) ou não há leitura: incidente sem duração
+    for fb in (lambda w, t: S(-9000), None):
+        o = build_outages(tmp, S(9999), first_back=fb)
+        assert total(o["down"]["WAN1"]) == 0 and o["unknown"]["WAN1"] == [T]
+    # TEMPORARY logo antes da queda é o início dela (10/12: 17:25:00 e RESTORED 17:25:59 com 30 s)
+    o = build_outages([ev(0, "NETWORK_FAILED_OVER_TO_BACKUP_WAN_TEMPORARY", 30),
+                       ev(59, "NETWORK_WAN_RESTORED", 30)], S(9999), first_back=lambda w, t: S(59))
+    assert total(o["down"]["WAN1"]) == 59 and not o["unknown"]["WAN1"]
+
+
+def test_failed_then_failover_without_return_is_one_outage():
+    o = build_outages([ev(0, "NETWORK_WAN_FAILED"), ev(10, "NETWORK_FAILED_OVER_TO_BACKUP_WAN")],
+                      S(9999), lambda w, t: S(300))
+    assert total(o["down"]["WAN1"]) == 300 and not o["unknown"]["WAN1"]
+
+
+def test_partial_days_and_unknown_never_green():
+    import pandas as pd
+    from ui.components import kpis as u
+    idx = pd.date_range("2026-12-07", periods=7)
+    df = u.add_derived(pd.DataFrame({"avail_internet": [100.0, 100.0] + [None] * 5,
+                                     "down_min_internet": [0.0, 0.0] + [None] * 5}, index=idx))
+    v, txt, _, note = u.evaluate(df, "avail_internet")
+    assert txt == "⚠ Incompleto" and "2 de 7" in note
+    one = u.add_derived(pd.DataFrame({"avail_internet": [100.0], "avail_wan1": [100.0], "unknown_wan1": [1.0]}))
+    assert u.evaluate(one, "avail_internet")[1] == "⚠ Incompleto"
+
+
+def test_deck_shows_missing_days():
+    import pandas as pd
+    from pptx import Presentation
+    from ui.components import kpis as u
+    from ui.components.board_deck import build_deck
+    idx = pd.date_range("2026-12-07", periods=7)
+    df = u.add_derived(pd.DataFrame({"avail_internet": [100.0, 100.0] + [None] * 5,
+                                     "down_min_internet": [0.0, 0.0] + [None] * 5}, index=idx))
+    per = u.split(df, "W-SUN")
+    prs = Presentation(io.BytesIO(build_deck(per, list(per)[0], {}, {})))
+    text = " | ".join(sh.text_frame.text if sh.has_text_frame else " ".join(c.text for r in sh.table.rows for c in r.cells)
+                      for sl in prs.slides for sh in sl.shapes if sh.has_text_frame or sh.has_table)
+    assert "✔ 100,00%" not in text and "2 de 7" in text and "medição incompleta" in text
+
+
+def test_monthly_uptime_comes_from_kpis():
+    with tempfile.TemporaryDirectory() as d:
+        db = DatabaseManager("sqlite:///" + os.path.join(d, "t.db"))
+        db.initialize_schema()
+        with db._session() as x:
+            for day, v1, vi in (("2026-12-01", 100.0, 100.0), ("2026-12-02", 99.88, 99.93)):
+                x.add(KpiDaily(day=day, metric="avail_wan1", value=v1, updated_at=T))
+                x.add(KpiDaily(day=day, metric="avail_internet", value=vi, updated_at=T))
+            # leituras "ok" durante a queda não podem mais inflar o número
+            x.add(WANStatus(timestamp=S(0), interface="WAN", status="ok", uptime=999999))
+            x.commit()
+        r = db.get_wan_uptime_stats(2026, 12)
+        assert (r["uptime_pct"], r["internet_pct"], r["days_measured"]) == (99.94, 99.965, 2)
 
 
 if __name__ == "__main__":
